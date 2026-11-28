@@ -3,3 +3,5 @@
 app/target/
 
 /development
+
+.env
