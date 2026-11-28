@@ -5,3 +5,4 @@ app/target/
 /development
 
 .env
+/bin/engine
