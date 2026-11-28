@@ -467,7 +467,7 @@ impl Runtimes {
         &self.installed
     }
 
-    /// The installed check itself, on demand: hybrid laptops run it once and on Refresh only.
+    /// The installed check itself, on demand: with BatteryProxy on it runs once and on Refresh only.
     pub fn scan() -> HashMap<&'static str, bool> {
         const UNIT_DIRS: [&str; 5] = [
             "~/.config/systemd/user",

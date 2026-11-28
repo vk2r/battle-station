@@ -28,8 +28,8 @@ Panel {
   // Runtimes this machine has: installed, or running even if the install check missed it.
   readonly property var foundRuntimes: runtimes.filter(function(runtime) { return runtime.running || runtime.installed !== false })
   readonly property bool hasRuntimes: foundRuntimes.length > 0
-  // Hybrid-graphics laptop: the runtimes list is saved, and Refresh checks it again.
-  readonly property bool hybrid: stats.hybrid === true
+  // BatteryProxy on: the runtimes list is saved, and Refresh checks it again.
+  readonly property bool cached: stats.cached === true
   readonly property var validated: stats.validated
   property bool refreshing: false
   function refreshRuntimes() {

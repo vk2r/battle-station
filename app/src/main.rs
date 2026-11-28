@@ -44,8 +44,11 @@ const CLOCK_TICKS: f64 = 100.0;
 struct Engine {
     gpu: Gpu,
     runtimes: Runtimes,
-    /// Hybrid-graphics laptop: engines are validated once and kept in a state file, not rescanned.
+    /// Hybrid-graphics laptop.
     hybrid: bool,
+    /// BatteryProxy on: engines are validated once and kept in a state file, not rescanned; the
+    /// panel's Refresh checks them again.
+    cached: bool,
     saved: Option<Saved>,
     /// BatteryProxy on (Settings): the runtimes are read through its ports, not their own.
     proxy_ports: Option<BTreeMap<&'static str, u16>>,
@@ -72,6 +75,7 @@ impl Engine {
             gpu: Gpu::new(preferred_gpu.as_deref()),
             runtimes,
             hybrid: hybrid::is_hybrid(),
+            cached: battery_proxy,
             saved: None,
             proxy_ports,
             cpus: std::thread::available_parallelism().map_or(1, |cpus| cpus.get()) as f64,
@@ -81,7 +85,7 @@ impl Engine {
         }
     }
 
-    /// Check the engines now and keep the result (hybrid laptops only).
+    /// Check the engines now and keep the result (BatteryProxy only).
     fn validate(&mut self) {
         let saved = hybrid::validate(&Runtimes::scan(), &hybrid::config_dir(), &hybrid::user_dir());
         // A state file that cannot be written still serves this session.
@@ -89,10 +93,10 @@ impl Engine {
         self.saved = Some(saved);
     }
 
-    /// Installed engines: the saved check on a hybrid laptop (validated when there is none), the
-    /// periodic scan everywhere else.
+    /// Installed engines: the saved check with BatteryProxy (validated when there is none), the
+    /// periodic scan otherwise.
     fn installed(&mut self) -> HashMap<&'static str, bool> {
-        if !self.hybrid {
+        if !self.cached {
             return self.runtimes.installed(30).clone();
         }
         if self.saved.is_none() {
@@ -255,9 +259,11 @@ impl Engine {
             "gpus": self.gpu.list(),
             "system": self.system_stats(),
             "active": active,
-            // Hybrid-graphics laptop, and when its engines were last validated (Unix time).
             "hybrid": self.hybrid,
-            "validated": self.saved.as_ref().filter(|_| self.hybrid).map(|saved| saved.validated),
+            // Runtimes kept in the state file (BatteryProxy on), and when they were last validated
+            // (Unix time): the panel shows Refresh.
+            "cached": self.cached,
+            "validated": self.saved.as_ref().filter(|_| self.cached).map(|saved| saved.validated),
             "llm_vram": llm_vram,
             "llm_spilled": runtimes.iter().map(|runtime| runtime["spilled"].as_u64().unwrap_or(0)).sum::<u64>(),
             // Everything else on the GPU: desktop compositor, shell, browser, driver.
@@ -336,7 +342,7 @@ fn main() {
     // The panel's Refresh button writes a line on stdin. The sender stays here so the receiver
     // never disconnects: when the panel closes stdin the loop just keeps its normal pace.
     let (commands, requests) = mpsc::channel::<String>();
-    if !once && engine.hybrid {
+    if !once && engine.cached {
         let commands = commands.clone();
         std::thread::spawn(move || {
             for line in std::io::stdin().lines().map_while(Result::ok) {

@@ -425,14 +425,14 @@ Column {
     font.pixelSize: Style.font.caption
   }
   // Air between the VRAM split and the runtimes; with no runtime installed
-  // the whole section disappears (except on hybrid laptops, which keep Refresh).
-  Item { width: 1; height: Style.space(3); visible: host.hasRuntimes || host.hybrid }
-  // Title left, Refresh right (hybrid-graphics laptops only).
+  // the whole section disappears (except when Refresh is shown).
+  Item { width: 1; height: Style.space(3); visible: host.hasRuntimes || host.cached }
+  // Title left, Refresh right (BatteryProxy on only).
   Item {
     x: page.inset
     width: parent.width - 2 * page.inset
     height: Math.max(runtimesHeader.implicitHeight, refreshButton.visible ? refreshButton.height : 0)
-    visible: host.hasRuntimes || host.hybrid
+    visible: host.hasRuntimes || host.cached
 
     PanelSectionHeader {
       id: runtimesHeader
@@ -444,7 +444,7 @@ Column {
       id: refreshButton
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
-      visible: host.hybrid
+      visible: host.cached
       text: host.t("refresh")
       // Always drawn as the kit draws a button under the cursor: border and fill.
       borderSpec: Border.controlSpec("hover-cursor", host.fg, Color.accent)
@@ -516,7 +516,12 @@ Column {
             iconSize: Style.font.caption
             horizontalPadding: Style.space(6)
             verticalPadding: Style.space(2)
+            // A click copies the port the panel reaches it on (BatteryProxy's or the official one).
             tooltipText: String(block.modelData.port)
+            onClicked: {
+              if (!block.modelData.port) return
+              Quickshell.execDetached(["wl-copy", String(block.modelData.port)])
+            }
           }
         }
 
