@@ -9,7 +9,22 @@
 # systemd unit that owns the process is stopped instead (whatever its name),
 # which ends its workers (KillMode=control-group). Nothing outside the user's
 # own units is touched, and nothing runs as root.
+#
+# With an engine id (llamacpp, ollama, lmstudio, vllm) only that engine is
+# freed; without one, all of them.
+#
+# With BatteryProxy on, it goes first: it frees what it started (and notes
+# that the runtime was freed on purpose); the engines it names are left alone.
 set -u
+
+only="${1:-}"
+freed=0
+detached=""
+engine="$(dirname "$0")/../bin/engine"
+if [[ -x $engine ]] && detached=$("$engine" detach ${only:+"$only"} 2>/dev/null); then
+  freed=1
+fi
+want() { [[ -z $only || $only == "$1" ]] && ! grep -qx "$1" <<<"$detached"; }
 
 api() { curl -fsS --max-time 5 "$@"; }
 
@@ -26,11 +41,9 @@ stop_units_of() {
   done
 }
 
-freed=0
-
 # llama.cpp: the router lists its models; a plain llama-server has no /models
 # states, so its unit is stopped.
-if pids=$(pgrep -u "$UID" -x llama-server); then
+if want llamacpp && pids=$(pgrep -u "$UID" -x llama-server); then
   listing=$(api http://127.0.0.1:8080/models 2>/dev/null)
   if jq -e '.data[0].status' >/dev/null 2>&1 <<<"$listing"; then
     models=$(jq -r '.data[] | select(.status.value | IN("loaded", "loading", "sleeping")) | .id' <<<"$listing")
@@ -50,7 +63,7 @@ if pids=$(pgrep -u "$UID" -x llama-server); then
 fi
 
 # Ollama (user or system service alike): drop every resident model right away.
-if pgrep -x ollama >/dev/null; then
+if want ollama && pgrep -x ollama >/dev/null; then
   while IFS= read -r model; do
     [[ -n $model ]] || continue
     api -X POST -d "$(jq -cn --arg model "$model" '{model: $model, keep_alive: 0}')" \
@@ -59,13 +72,13 @@ if pgrep -x ollama >/dev/null; then
 fi
 
 # vLLM keeps its model for the life of the server.
-if pids=$(pgrep -u "$UID" -f 'vllm(\s+serve|\.entrypoints)'); then
+if want vllm && pids=$(pgrep -u "$UID" -f 'vllm(\s+serve|\.entrypoints)'); then
   stop_units_of $pids && freed=1
 fi
 
 # LM Studio: unload all models, keep the daemon.
 lms_bin="$(command -v lms || echo "$HOME/.lmstudio/bin/lms")"
-if [[ -x $lms_bin ]] && pgrep -f "lm-studio --run-as-service|\.lmstudio/extensions" >/dev/null; then
+if want lmstudio && [[ -x $lms_bin ]] && pgrep -f "lm-studio --run-as-service|\.lmstudio/extensions" >/dev/null; then
   "$lms_bin" unload --all >/dev/null 2>&1 && freed=1
 fi
 

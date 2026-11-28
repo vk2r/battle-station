@@ -28,7 +28,7 @@ git fetch -q origin main
 # The same check as verify-binaries.yml, from the bot commit that last wrote bin/engine.
 built_from="$(git log -1 --format=%B -- bin/engine | grep -oE 'from [0-9a-f]{40}' | head -1 | cut -d' ' -f2 || true)"
 [[ -n $built_from ]] || die "bin/engine was not committed by Build engine; wait for it to finish and pull"
-for path in engine mise.toml scripts/build-engine.sh; do
+for path in app mise.toml scripts/build-engine.sh; do
   [[ "$(git rev-parse "$built_from:$path" 2>/dev/null)" == "$(git rev-parse "HEAD:$path")" ]] ||
     die "bin/ is older than $path; wait for Build engine to commit the new binaries and pull"
 done

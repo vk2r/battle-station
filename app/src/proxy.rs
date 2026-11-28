@@ -1,0 +1,969 @@
+//! BatteryProxy: one listener per runtime, in front of the runtime's official port.
+//!
+//! It exists for monitoring. On a hybrid laptop only model calls, and the usage data of a model
+//! that already holds the GPU, may reach the runtime; everything else the widget asks is answered
+//! here, so the dGPU can stay suspended. A runtime is started on the first model call and stopped
+//! or unloaded after `[idle] after` without calls. Design: development/proxy.md.
+//!
+//! `engine proxy` runs it. The widget's engine starts it while BatteryProxy is on in Settings and
+//! stops it when it is off; it outlives the engine, so restarting the panel keeps the runtimes up.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::{http, hybrid, procs};
+
+const HEAD_LIMIT: usize = 64 << 10;
+const BODY_LIMIT: usize = 512 << 20;
+/// A client has this long to send its request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// A start request for the spawner thread, with where to send the child.
+type Spawn = (Command, mpsc::Sender<std::io::Result<Child>>);
+
+/// The thread that starts runtimes. PR_SET_PDEATHSIG fires when the *thread* that forked the
+/// child ends, so children must come from one that lives as long as BatteryProxy, never from
+/// a connection's thread.
+static SPAWNER: OnceLock<Mutex<mpsc::Sender<Spawn>>> = OnceLock::new();
+
+fn start(command: Command) -> std::io::Result<Child> {
+    let spawner = SPAWNER.get_or_init(|| {
+        let (requests, incoming) = mpsc::channel::<Spawn>();
+        std::thread::spawn(move || {
+            for (mut command, reply) in incoming {
+                let _ = reply.send(command.spawn());
+            }
+        });
+        Mutex::new(requests)
+    });
+    let (reply, answer) = mpsc::channel();
+    let sent = spawner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).send((command, reply));
+    sent.map_err(|_| std::io::Error::other("spawner gone"))?;
+    answer.recv().map_err(|_| std::io::Error::other("spawner gone"))?
+}
+
+// --- Configuration -----------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct Lifecycle {
+    /// child | daemon | systemd-user | external
+    mode: String,
+    unit: String,
+    start: Vec<Vec<String>>,
+    stop: Vec<Vec<String>>,
+    start_timeout: Duration,
+    stop_timeout: Duration,
+    stop_on_exit: bool,
+}
+
+#[derive(Debug, Default)]
+struct Config {
+    id: String,
+    host: String,
+    port: u16,
+    upstream: u16,
+    probe: String,
+    command: Vec<String>,
+    /// `[engine] required_args`, resolved: the plugin adds nothing else.
+    args: Vec<String>,
+    wake_methods: Vec<String>,
+    wake_paths: Vec<String>,
+    unknown_wakes: bool,
+    unload_paths: Vec<String>,
+    unload_bodies: Vec<String>,
+    quiet_paths: Vec<String>,
+    needs_engine: Vec<String>,
+    synthesize: HashMap<String, Value>,
+    /// `[quiet] remember`: GETs whose last answer is kept for when the runtime is down.
+    remember: Vec<String>,
+    block_paths: Vec<String>,
+    lifecycle: Lifecycle,
+    idle_after: Option<Duration>,
+    idle_action: String,
+}
+
+fn value<'a>(table: &'a toml::Table, key: &str) -> Option<&'a toml::Value> {
+    let mut parts = key.split('.');
+    let mut value = table.get(parts.next()?)?;
+    for part in parts {
+        value = value.get(part)?;
+    }
+    Some(value)
+}
+
+fn text(table: &toml::Table, key: &str) -> String {
+    value(table, key).and_then(toml::Value::as_str).unwrap_or_default().to_string()
+}
+
+fn strings(table: &toml::Table, key: &str) -> Vec<String> {
+    value(table, key)
+        .and_then(toml::Value::as_array)
+        .map(|items| items.iter().filter_map(toml::Value::as_str).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+fn millis(table: &toml::Table, key: &str, default: u64) -> Duration {
+    let ms = value(table, key).and_then(toml::Value::as_integer).and_then(|ms| u64::try_from(ms).ok());
+    Duration::from_millis(ms.unwrap_or(default))
+}
+
+fn port(table: &toml::Table, key: &str) -> Option<u16> {
+    u16::try_from(value(table, key)?.as_integer()?).ok()
+}
+
+/// "90s", "500ms", "5m", "1h"; a bare number is seconds.
+fn duration(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    let split = text.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(text.len());
+    let number: u64 = text[..split].parse().ok()?;
+    match &text[split..] {
+        "ms" => Some(Duration::from_millis(number)),
+        "" | "s" => Some(Duration::from_secs(number)),
+        "m" => Some(Duration::from_secs(number * 60)),
+        "h" => Some(Duration::from_secs(number * 3600)),
+        _ => None,
+    }
+}
+
+/// `~/` at the start of an argument is the user's home, as a shell would expand it.
+fn expand(arg: String) -> String {
+    match arg.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", std::env::var("HOME").unwrap_or_default()),
+        None => arg,
+    }
+}
+
+impl Config {
+    fn parse(table: &toml::Table) -> Option<Config> {
+        let commands = |key: &str| -> Vec<Vec<String>> {
+            value(table, key)
+                .and_then(toml::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(toml::Value::as_array)
+                        .map(|command| command.iter().filter_map(toml::Value::as_str).map(String::from).collect())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let synthesize = value(table, "quiet.synthesize")
+            .and_then(toml::Value::as_table)
+            .map(|answers| {
+                answers
+                    .iter()
+                    .filter_map(|(path, answer)| Some((path.clone(), serde_json::to_value(answer).ok()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let lifecycle = Lifecycle {
+            mode: text(table, "lifecycle.mode"),
+            unit: text(table, "lifecycle.unit"),
+            start: commands("lifecycle.start"),
+            stop: commands("lifecycle.stop"),
+            start_timeout: millis(table, "lifecycle.start_timeout_ms", 60_000),
+            stop_timeout: millis(table, "lifecycle.stop_timeout_ms", 10_000),
+            stop_on_exit: text(table, "lifecycle.on_proxy_exit") == "stop",
+        };
+        let idle_after = value(table, "idle.after").and_then(toml::Value::as_str).and_then(duration);
+        Some(Config {
+            id: text(table, "id"),
+            host: Some(text(table, "proxy.host")).filter(|host| !host.is_empty()).unwrap_or("127.0.0.1".into()),
+            port: port(table, "proxy.port")?,
+            upstream: port(table, "upstream.port")?,
+            probe: text(table, "upstream.probe"),
+            command: strings(table, "engine.command"),
+            args: hybrid::engine_args(&[], table).into_iter().map(expand).collect(),
+            wake_methods: strings(table, "wake.methods"),
+            wake_paths: strings(table, "wake.paths"),
+            unknown_wakes: text(table, "wake.unknown") == "wake",
+            unload_paths: strings(table, "wake.unload_paths"),
+            unload_bodies: strings(table, "wake.unload_bodies"),
+            quiet_paths: strings(table, "quiet.paths"),
+            needs_engine: strings(table, "quiet.needs_engine"),
+            synthesize,
+            remember: strings(table, "quiet.remember"),
+            block_paths: strings(table, "block.paths"),
+            lifecycle,
+            idle_after,
+            idle_action: Some(text(table, "idle.action"))
+                .filter(|action| !action.is_empty())
+                .unwrap_or("nothing".into()),
+        })
+    }
+}
+
+// --- Routing -----------------------------------------------------------------------
+
+/// `/api/v0/models/{model}` matches any path under `/api/v0/models/` (model ids contain "/").
+fn matches(pattern: &str, path: &str) -> bool {
+    match pattern.split_once('{') {
+        Some((prefix, _)) => path.len() > prefix.len() && path.starts_with(prefix),
+        None => pattern == path,
+    }
+}
+
+fn listed(patterns: &[String], path: &str) -> bool {
+    patterns.iter().any(|pattern| matches(pattern, path))
+}
+
+/// An Ollama-style unload: `keep_alive` 0 and nothing to generate.
+fn unloads(body: &[u8]) -> bool {
+    let Ok(body) = serde_json::from_slice::<Value>(body) else { return false };
+    let zero = match &body["keep_alive"] {
+        Value::Number(number) => number.as_f64() == Some(0.0),
+        Value::String(text) => matches!(text.trim(), "0" | "0s" | "0m" | "0h"),
+        _ => false,
+    };
+    let empty = |key: &str| match &body[key] {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        _ => false,
+    };
+    zero && empty("prompt") && empty("messages")
+}
+
+#[derive(Debug, PartialEq)]
+enum Route {
+    /// Never forwarded.
+    Block,
+    /// Frees the model: forwarded only if the runtime is up, and not counted as use.
+    Unload,
+    /// Monitoring: forwarded while the runtime is up, answered here otherwise; never wakes it.
+    Quiet,
+    /// Monitoring that only the runtime can answer: forwarded while it is up, refused otherwise.
+    NeedsEngine,
+    /// A model call: starts the runtime, then forwards.
+    Wake,
+}
+
+fn route(config: &Config, method: &str, path: &str, websocket: bool, body: &[u8]) -> Route {
+    if listed(&config.block_paths, path) {
+        return Route::Block;
+    }
+    if listed(&config.unload_paths, path) || (method == "POST" && listed(&config.unload_bodies, path) && unloads(body))
+    {
+        return Route::Unload;
+    }
+    if listed(&config.quiet_paths, path) {
+        return Route::Quiet;
+    }
+    if listed(&config.needs_engine, path) {
+        return Route::NeedsEngine;
+    }
+    if listed(&config.wake_paths, path) {
+        let method = if websocket { "WS" } else { method };
+        return if config.wake_methods.iter().any(|allowed| allowed == method) {
+            Route::Wake
+        } else {
+            Route::NeedsEngine
+        };
+    }
+    if config.unknown_wakes { Route::Wake } else { Route::NeedsEngine }
+}
+
+// --- HTTP --------------------------------------------------------------------------
+
+struct Request {
+    method: String,
+    /// Path and query, as the client sent them.
+    target: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    websocket: bool,
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+}
+
+fn read_line(reader: &mut impl BufRead, budget: &mut usize) -> std::io::Result<String> {
+    let mut line = Vec::new();
+    reader.by_ref().take(*budget as u64 + 1).read_until(b'\n', &mut line)?;
+    if line.len() > *budget || !line.ends_with(b"\n") {
+        return Err(std::io::Error::other("request head too large or cut"));
+    }
+    *budget -= line.len();
+    Ok(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn read_request(reader: &mut impl BufRead) -> std::io::Result<Request> {
+    let mut budget = HEAD_LIMIT;
+    let first = read_line(reader, &mut budget)?;
+    let mut parts = first.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        return Err(std::io::Error::other("bad request line"));
+    };
+    let mut headers = Vec::new();
+    loop {
+        let line = read_line(reader, &mut budget)?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_string(), value.trim().to_string()));
+        }
+    }
+    let mut body = Vec::new();
+    let chunked =
+        header(&headers, "transfer-encoding").is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    if chunked {
+        loop {
+            let mut budget = HEAD_LIMIT;
+            let size = read_line(reader, &mut budget)?;
+            let size = usize::from_str_radix(size.split(';').next().unwrap_or("").trim(), 16)
+                .map_err(|_| std::io::Error::other("bad chunk"))?;
+            if size == 0 {
+                while !read_line(reader, &mut budget)?.is_empty() {}
+                break;
+            }
+            if body.len() + size > BODY_LIMIT {
+                return Err(std::io::Error::other("body too large"));
+            }
+            let start = body.len();
+            body.resize(start + size, 0);
+            reader.read_exact(&mut body[start..])?;
+            read_line(reader, &mut budget)?;
+        }
+    } else if let Some(length) = header(&headers, "content-length") {
+        let length: usize = length.parse().map_err(|_| std::io::Error::other("bad length"))?;
+        if length > BODY_LIMIT {
+            return Err(std::io::Error::other("body too large"));
+        }
+        body.resize(length, 0);
+        reader.read_exact(&mut body)?;
+    }
+    let websocket = header(&headers, "upgrade").is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    let path = target.split(['?', '#']).next().unwrap_or("/").to_string();
+    Ok(Request { method: method.to_string(), target: target.to_string(), path, headers, body, websocket })
+}
+
+fn respond(stream: &mut TcpStream, status: u16, body: &Value) {
+    let reason = match status {
+        200 => "OK",
+        403 => "Forbidden",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Service Unavailable",
+    };
+    let (kind, body) = match body {
+        Value::String(text) => ("text/plain; charset=utf-8", text.clone()),
+        other => ("application/json", other.to_string()),
+    };
+    let reply = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(reply.as_bytes());
+}
+
+/// A remembered answer, as the runtime sent its body.
+fn respond_bytes(stream: &mut TcpStream, body: &[u8]) {
+    let kind = if body.starts_with(b"{") || body.starts_with(b"[") { "application/json" } else { "text/plain" };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body));
+}
+
+fn error(stream: &mut TcpStream, status: u16, message: &str) {
+    respond(stream, status, &json!({"error": {"message": message, "type": "battery_proxy"}}));
+}
+
+/// Send the request to the runtime and stream its answer back, untouched: SSE and chunked
+/// replies arrive as they are produced. A WebSocket upgrade is spliced both ways.
+fn forward(client: &mut TcpStream, upstream_port: u16, request: &Request) -> std::io::Result<()> {
+    let mut upstream = TcpStream::connect(("127.0.0.1", upstream_port))?;
+    let mut head = format!("{} {} HTTP/1.1\r\n", request.method, request.target);
+    for (name, value) in &request.headers {
+        let hop =
+            ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "content-length", "te", "upgrade"];
+        if !hop.iter().any(|hop| name.eq_ignore_ascii_case(hop)) {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    if request.websocket {
+        head.push_str("Connection: Upgrade\r\nUpgrade: websocket\r\n");
+    } else {
+        head.push_str("Connection: close\r\n");
+    }
+    if !request.body.is_empty() || matches!(request.method.as_str(), "POST" | "PUT" | "PATCH") {
+        head.push_str(&format!("Content-Length: {}\r\n", request.body.len()));
+    }
+    head.push_str("\r\n");
+    upstream.write_all(head.as_bytes())?;
+    upstream.write_all(&request.body)?;
+    client.set_read_timeout(None)?;
+    if request.websocket {
+        let (mut from_client, mut to_upstream) = (client.try_clone()?, upstream.try_clone()?);
+        let pump = std::thread::spawn(move || {
+            let _ = std::io::copy(&mut from_client, &mut to_upstream);
+            let _ = to_upstream.shutdown(Shutdown::Write);
+        });
+        let _ = std::io::copy(&mut upstream, client);
+        let _ = client.shutdown(Shutdown::Both);
+        let _ = pump.join();
+        return Ok(());
+    }
+    std::io::copy(&mut upstream, client)?;
+    Ok(())
+}
+
+// --- Runtime state and lifecycle ---------------------------------------------------
+
+struct State {
+    inflight: u32,
+    last_use: Instant,
+    /// The idle action already ran since the last call.
+    idled: bool,
+    /// The runtime BatteryProxy started itself (`lifecycle.mode = "child"`).
+    child: Option<Child>,
+    /// Last answer to each `[quiet] remember` path, by path and query.
+    remembered: HashMap<String, Vec<u8>>,
+}
+
+struct Runtime {
+    config: Config,
+    state: Mutex<State>,
+    /// One start at a time: calls that arrive while it starts wait for the same start.
+    starting: Mutex<()>,
+}
+
+fn log(id: &str, message: &str) {
+    eprintln!("[{}] {id}: {message}", humantime());
+}
+
+fn humantime() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let day = secs % 86_400;
+    format!("{:02}:{:02}:{:02}Z", day / 3600, day % 3600 / 60, day % 60)
+}
+
+fn run(command: &[String], timeout: Duration) -> bool {
+    let Some((program, args)) = command.split_first() else { return false };
+    crate::runtimes::run_status(Command::new(program).args(args), timeout)
+}
+
+impl Runtime {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn up(&self) -> bool {
+        http::port_open(self.config.upstream)
+    }
+
+    /// Ready for model calls: `/health`-style probes must answer 2xx, the rest need the port.
+    fn ready(&self) -> bool {
+        if self.config.probe.starts_with('/') {
+            http::get(self.config.upstream, &self.config.probe).is_some()
+        } else {
+            self.up()
+        }
+    }
+
+    fn begin(&self) {
+        let mut state = self.state();
+        state.inflight += 1;
+        state.idled = false;
+        state.last_use = Instant::now();
+    }
+
+    fn end(&self) {
+        let mut state = self.state();
+        state.inflight = state.inflight.saturating_sub(1);
+        state.last_use = Instant::now();
+    }
+
+    fn ensure_up(&self) -> Result<(), String> {
+        let _start = self.starting.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.ready() {
+            return Ok(());
+        }
+        let lifecycle = &self.config.lifecycle;
+        log(&self.config.id, &format!("starting ({})", lifecycle.mode));
+        match lifecycle.mode.as_str() {
+            "child" => self.spawn()?,
+            "daemon" => {
+                for command in &lifecycle.start {
+                    run(command, lifecycle.start_timeout);
+                }
+            }
+            "systemd-user" => {
+                run(
+                    &["systemctl".into(), "--user".into(), "start".into(), lifecycle.unit.clone()],
+                    lifecycle.start_timeout,
+                );
+            }
+            _ => {} // external: the user's service; wait for it
+        }
+        let deadline = Instant::now() + lifecycle.start_timeout;
+        while Instant::now() < deadline {
+            if self.ready() {
+                log(&self.config.id, "ready");
+                return Ok(());
+            }
+            if let Some(child) = self.state().child.as_mut()
+                && !matches!(child.try_wait(), Ok(None))
+            {
+                return Err(format!("{} exited while starting", self.config.id));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Err(format!("{} did not become ready in {} s", self.config.id, lifecycle.start_timeout.as_secs()))
+    }
+
+    /// `[engine] command` plus `required_args`, in its own process group so stopping it takes
+    /// its workers along; it dies with BatteryProxy.
+    fn spawn(&self) -> Result<(), String> {
+        let Some((program, base)) = self.config.command.split_first() else {
+            return Err(format!("{}: [engine] command is empty", self.config.id));
+        };
+        let mut command = Command::new(program);
+        command.args(base).args(&self.config.args).stdin(Stdio::null()).process_group(0);
+        // SAFETY: prctl is async-signal-safe and touches only the new process.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        let child = start(command).map_err(|error| format!("{program}: {error}"))?;
+        self.state().child = Some(child);
+        Ok(())
+    }
+
+    fn stop(&self) {
+        let lifecycle = &self.config.lifecycle;
+        match lifecycle.mode.as_str() {
+            "child" => {
+                let Some(mut child) = self.state().child.take() else { return };
+                let group = -(child.id() as i32);
+                // SAFETY: plain kill(2) on the child's own process group.
+                unsafe { libc::kill(group, libc::SIGTERM) };
+                let deadline = Instant::now() + lifecycle.stop_timeout;
+                while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                // SAFETY: as above.
+                unsafe { libc::kill(group, libc::SIGKILL) };
+                let _ = child.wait();
+            }
+            "daemon" => {
+                for command in &lifecycle.stop {
+                    run(command, lifecycle.stop_timeout);
+                }
+            }
+            "systemd-user" => {
+                run(
+                    &["systemctl".into(), "--user".into(), "stop".into(), lifecycle.unit.clone()],
+                    lifecycle.stop_timeout,
+                );
+            }
+            _ => return, // external: never stopped here
+        }
+        if self.up() {
+            log(&self.config.id, "warning: still listening after stop");
+        } else {
+            log(&self.config.id, "stopped");
+        }
+    }
+
+    /// Free the GPU but keep the runtime: Ollama unloads each model in `/api/ps`, LM Studio
+    /// unloads everything through its CLI.
+    fn unload(&self) {
+        match self.config.id.as_str() {
+            "ollama" => {
+                let loaded = http::json(self.config.upstream, "/api/ps");
+                for model in loaded.as_ref().and_then(|ps| ps["models"].as_array()).into_iter().flatten() {
+                    if let Some(name) = model["name"].as_str() {
+                        http::post_json(
+                            self.config.upstream,
+                            "/api/generate",
+                            &json!({"model": name, "keep_alive": 0}),
+                        );
+                    }
+                }
+            }
+            "lmstudio" => {
+                let lms = self.config.command.first().cloned().unwrap_or("lms".into());
+                run(&[lms, "unload".into(), "--all".into()], self.config.lifecycle.stop_timeout);
+            }
+            _ => return,
+        }
+        log(&self.config.id, "unloaded");
+    }
+
+    /// Run `[idle] action` once the runtime has gone `[idle] after` without calls.
+    fn check_idle(&self) {
+        let Some(after) = self.config.idle_after else { return };
+        {
+            let state = self.state();
+            if state.idled || state.inflight > 0 || state.last_use.elapsed() < after {
+                return;
+            }
+        }
+        let action = self.config.idle_action.as_str();
+        if self.has_work(action) {
+            log(&self.config.id, &format!("idle for {} s: {action}", after.as_secs()));
+            self.release(action);
+        }
+        self.state().idled = true;
+    }
+
+    /// Whether `action` would free anything: in `child` mode only what BatteryProxy started.
+    fn has_work(&self, action: &str) -> bool {
+        match (action, self.config.lifecycle.mode.as_str()) {
+            ("stop", "child") => self.state().child.is_some(),
+            ("stop", "external") | ("nothing", _) => false,
+            _ => self.up(),
+        }
+    }
+
+    fn release(&self, action: &str) {
+        if action == "stop" && self.config.id == "lmstudio" {
+            self.unload();
+        }
+        match action {
+            "stop" => self.stop(),
+            "unload" => self.unload(),
+            _ => {}
+        }
+    }
+
+    /// What Detach (`POST /battlestation/detach`) does now: the `[idle]` action, or else
+    /// unloading where the runtime can unload (Ollama, LM Studio); nothing when the
+    /// runtime is down or not BatteryProxy's to stop.
+    fn detach_action(&self) -> Option<&str> {
+        let configured = self.config.idle_action.as_str();
+        if self.has_work(configured) {
+            Some(configured)
+        } else {
+            (matches!(self.config.id.as_str(), "ollama" | "lmstudio") && self.up()).then_some("unload")
+        }
+    }
+
+    /// `GET /battlestation/status`: what the panel shows for a runtime with no process.
+    fn status(&self) -> Value {
+        let lifecycle = &self.config.lifecycle;
+        let wakes = match lifecycle.mode.as_str() {
+            "child" => !self.config.command.is_empty(),
+            "daemon" => !lifecycle.start.is_empty(),
+            "systemd-user" => !lifecycle.unit.is_empty(),
+            _ => false,
+        };
+        let up = self.up();
+        let state = self.state();
+        json!({
+            "id": self.config.id,
+            "up": up,
+            // Down, and the next model call starts it: asleep, not stopped.
+            "asleep": !up && wakes,
+            "idled": state.idled,
+            "inflight": state.inflight,
+            "started": state.child.is_some(),
+        })
+    }
+
+    /// BatteryProxy's own routes, under `/battlestation/`.
+    fn control(&self, stream: &mut TcpStream, method: &str, name: &str) {
+        match (method, name) {
+            ("GET", "status") => respond(stream, 200, &self.status()),
+            ("POST", "detach") => {
+                let action = self.detach_action().map(String::from);
+                // Stopping may take `stop_timeout`: the answer goes first.
+                respond(stream, 200, &json!({"freeing": action.is_some()}));
+                let _ = stream.shutdown(Shutdown::Both);
+                if let Some(action) = action {
+                    log(&self.config.id, &format!("detach: {action}"));
+                    self.release(&action);
+                }
+                self.state().idled = true;
+            }
+            _ => error(stream, 404, "unknown BatteryProxy route"),
+        }
+    }
+
+    /// A `[quiet] remember` GET while the runtime is up: fetched whole, kept, and passed on.
+    fn remember(&self, stream: &mut TcpStream, target: &str) -> bool {
+        let Some(body) = http::get(self.config.upstream, target) else { return false };
+        respond_bytes(stream, &body);
+        self.state().remembered.insert(target.to_string(), body);
+        true
+    }
+
+    fn handle(&self, mut stream: TcpStream) {
+        let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
+        let Ok(reader) = stream.try_clone() else { return };
+        let mut reader = BufReader::new(reader);
+        let request = match read_request(&mut reader) {
+            Ok(request) => request,
+            Err(_) => return error(&mut stream, 400, "bad request"),
+        };
+        let config = &self.config;
+        if let Some(name) = request.path.strip_prefix("/battlestation/") {
+            return self.control(&mut stream, &request.method, name);
+        }
+        let result = match route(config, &request.method, &request.path, request.websocket, &request.body) {
+            Route::Block => return error(&mut stream, 403, "blocked by BatteryProxy"),
+            Route::Unload if !self.up() => return respond(&mut stream, 200, &json!({"status": "nothing loaded"})),
+            Route::Quiet if !self.up() => {
+                if let Some(answer) = config.synthesize.get(&request.path) {
+                    return respond(&mut stream, 200, answer);
+                }
+                let remembered = self.state().remembered.get(&request.target).cloned();
+                return match remembered {
+                    Some(body) => respond_bytes(&mut stream, &body),
+                    None => error(&mut stream, 503, "runtime asleep (BatteryProxy)"),
+                };
+            }
+            Route::Quiet
+                if request.method == "GET"
+                    && listed(&config.remember, &request.path)
+                    && self.remember(&mut stream, &request.target) =>
+            {
+                Ok(())
+            }
+            Route::NeedsEngine if !self.up() => return error(&mut stream, 503, "runtime asleep (BatteryProxy)"),
+            Route::Unload | Route::Quiet | Route::NeedsEngine => forward(&mut stream, config.upstream, &request),
+            Route::Wake => {
+                self.begin();
+                let result = match self.ensure_up() {
+                    Ok(()) => forward(&mut stream, config.upstream, &request),
+                    Err(message) => {
+                        log(&config.id, &message);
+                        error(&mut stream, 503, &message);
+                        Ok(())
+                    }
+                };
+                self.end();
+                result
+            }
+        };
+        if let Err(error) = result {
+            // The client went away mid-stream, or the runtime closed: nothing to answer.
+            let _ = error;
+        }
+    }
+}
+
+// --- Process -----------------------------------------------------------------------
+
+/// `$XDG_RUNTIME_DIR/battlestation/proxy.pid`: one BatteryProxy per user.
+fn pid_file() -> PathBuf {
+    let base = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|path| PathBuf::from(path).is_absolute())
+        .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
+    PathBuf::from(base).join("battlestation/proxy.pid")
+}
+
+/// The pid of a live `engine proxy`, if the pid file names one.
+fn running() -> Option<i32> {
+    let pid = std::fs::read_to_string(pid_file()).ok()?.trim().parse::<i32>().ok()?;
+    let argv = procs::argv(&pid.to_string());
+    let is_proxy = argv.get(1).is_some_and(|arg| arg == "proxy")
+        && argv.first().is_some_and(|exe| exe.rsplit('/').next() == Some("engine"));
+    (is_proxy && procs::trusted(&pid.to_string())).then_some(pid)
+}
+
+/// Start BatteryProxy unless it already runs: detached, in its own process group, logging to
+/// `$XDG_STATE_HOME/battlestation/proxy.log`.
+pub fn ensure_running() {
+    if running().is_some() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let log = hybrid::state_file().with_file_name("proxy.log");
+    if let Some(parent) = log.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let stderr = std::fs::File::create(&log).map(Stdio::from).unwrap_or(Stdio::null());
+    let mut command = Command::new(exe);
+    command.arg("proxy").stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr).process_group(0);
+    if let Ok(mut child) = command.spawn() {
+        // Reaped here while the engine lives; afterwards init adopts it.
+        std::thread::spawn(move || child.wait());
+    }
+}
+
+/// Stop BatteryProxy (Settings turned it off); it stops the runtimes it started.
+pub fn stop_running() {
+    if let Some(pid) = running() {
+        // SAFETY: plain kill(2) on a pid just checked to be our own `engine proxy`.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+}
+
+/// `engine detach [runtime]`: Detach through BatteryProxy, so it knows the runtime was freed
+/// on purpose. True (exit 0) when BatteryProxy is freeing something; otherwise (or when it is off)
+/// free-gpu.sh then frees whatever BatteryProxy did not start.
+pub fn detach_main(only: Option<&str>) -> bool {
+    if running().is_none() {
+        return false;
+    }
+    let ports = hybrid::proxy_ports(&hybrid::config_dir(), &hybrid::user_dir());
+    let mut freeing = false;
+    for (id, port) in ports.iter().filter(|(id, _)| only.is_none_or(|only| only == **id)) {
+        let answer = http::post_json(*port, "/battlestation/detach", &json!({}));
+        if answer.as_ref().is_some_and(|answer| answer["freeing"] == true) {
+            println!("{id}");
+            freeing = true;
+        }
+    }
+    freeing
+}
+
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// `engine proxy`: listen on every runtime's `[proxy]` port until SIGTERM.
+pub fn main() {
+    if let Some(pid) = running() {
+        eprintln!("BatteryProxy already runs (pid {pid})");
+        return;
+    }
+    let pid_path = pid_file();
+    if let Some(parent) = pid_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&pid_path, std::process::id().to_string());
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    let (defaults, user) = (hybrid::config_dir(), hybrid::user_dir());
+    let mut runtimes = Vec::new();
+    for (id, _) in crate::RUNTIMES {
+        let Some(config) = hybrid::config(&defaults, &user, id).as_ref().and_then(Config::parse) else {
+            log(id, "no valid configuration, skipped");
+            continue;
+        };
+        let listener = match TcpListener::bind((config.host.as_str(), config.port)) {
+            Ok(listener) => listener,
+            Err(error) => {
+                log(id, &format!("cannot listen on {}:{}: {error}", config.host, config.port));
+                continue;
+            }
+        };
+        log(id, &format!("listening on {}:{} -> {}", config.host, config.port, config.upstream));
+        let state =
+            State { inflight: 0, last_use: Instant::now(), idled: false, child: None, remembered: HashMap::new() };
+        let runtime = Arc::new(Runtime { config, state: Mutex::new(state), starting: Mutex::new(()) });
+        let accepting = Arc::clone(&runtime);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let runtime = Arc::clone(&accepting);
+                std::thread::spawn(move || runtime.handle(stream));
+            }
+        });
+        runtimes.push(runtime);
+    }
+    let mut ticks = 0u32;
+    while !STOP.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(250));
+        ticks += 1;
+        if ticks.is_multiple_of(8) {
+            for runtime in &runtimes {
+                runtime.check_idle();
+            }
+        }
+    }
+    for runtime in &runtimes {
+        if runtime.config.lifecycle.stop_on_exit {
+            runtime.stop();
+        }
+    }
+    if std::fs::read_to_string(&pid_path).is_ok_and(|pid| pid.trim() == std::process::id().to_string()) {
+        let _ = std::fs::remove_file(&pid_path);
+    }
+    log("proxy", "exit");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn shipped(id: &str) -> Config {
+        let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtimes");
+        let table = hybrid::config(&defaults, Path::new("/nonexistent"), id).unwrap();
+        Config::parse(&table).unwrap()
+    }
+
+    #[test]
+    fn shipped_configs_parse() {
+        let llama = shipped("llamacpp");
+        assert_eq!((llama.port, llama.upstream), (9080, 8080));
+        assert_eq!(llama.args, ["--metrics", "--slots", "--port", "8080"]);
+        assert_eq!(llama.idle_after, Some(Duration::from_secs(90)));
+        assert!(llama.lifecycle.stop_on_exit);
+        let vllm = shipped("vllm");
+        assert!(vllm.args[1].ends_with("/vllm/config.yaml") && !vllm.args[1].starts_with('~'));
+        assert_eq!(shipped("lmstudio").lifecycle.start.len(), 2);
+        assert_eq!(shipped("ollama").synthesize["/api/ps"], json!({"models": []}));
+        assert_eq!(shipped("vllm").remember, ["/version"]);
+    }
+
+    #[test]
+    fn routes() {
+        let llama = shipped("llamacpp");
+        assert_eq!(route(&llama, "GET", "/metrics", false, b""), Route::Quiet);
+        assert_eq!(route(&llama, "POST", "/v1/chat/completions", false, b""), Route::Wake);
+        assert_eq!(route(&llama, "GET", "/v1/realtime", true, b""), Route::Wake);
+        assert_eq!(route(&llama, "GET", "/v1/chat/completions", false, b""), Route::NeedsEngine);
+        assert_eq!(route(&llama, "POST", "/models/unload", false, b""), Route::Unload);
+        assert_eq!(route(&llama, "GET", "/something-new", false, b""), Route::Wake);
+        let vllm = shipped("vllm");
+        assert_eq!(route(&vllm, "POST", "/sleep", false, b""), Route::Block);
+        assert_eq!(route(&vllm, "POST", "/tokenize", false, b""), Route::NeedsEngine);
+        let lmstudio = shipped("lmstudio");
+        assert_eq!(route(&lmstudio, "GET", "/api/v0/models/qwen/qwen3-8b", false, b""), Route::Quiet);
+        assert_eq!(route(&lmstudio, "GET", "/api/v0/models/", false, b""), Route::Wake);
+        let ollama = shipped("ollama");
+        assert_eq!(route(&ollama, "POST", "/api/generate", false, br#"{"model":"q","keep_alive":0}"#), Route::Unload);
+        assert_eq!(route(&ollama, "POST", "/api/generate", false, br#"{"model":"q","prompt":"hi"}"#), Route::Wake);
+        assert_eq!(route(&ollama, "POST", "/api/show", false, b""), Route::Quiet);
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration("90s"), Some(Duration::from_secs(90)));
+        assert_eq!(duration("500ms"), Some(Duration::from_millis(500)));
+        assert_eq!(duration("5m"), Some(Duration::from_secs(300)));
+        assert_eq!(duration("90"), Some(Duration::from_secs(90)));
+        assert_eq!(duration("soon"), None);
+    }
+
+    #[test]
+    fn reads_plain_and_chunked_requests() {
+        let raw = b"POST /v1/chat/completions?x=1 HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n{}";
+        let request = read_request(&mut &raw[..]).unwrap();
+        assert_eq!(
+            (request.path.as_str(), request.target.as_str()),
+            ("/v1/chat/completions", "/v1/chat/completions?x=1")
+        );
+        assert_eq!(request.body, b"{}");
+        let raw = b"POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        assert_eq!(read_request(&mut &raw[..]).unwrap().body, b"{}");
+        let raw = b"GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        assert!(read_request(&mut &raw[..]).unwrap().websocket);
+    }
+}

@@ -117,6 +117,16 @@ Ui.BarWidget {
     root.bar.shell.updateEntryInline(root.moduleName, next)
   }
 
+  // BatteryProxy, switched on in the settings' Plugin section; stored only when on.
+  readonly property bool batteryProxy: String(root.setting("batteryProxy", false)) === "true"
+  function setBatteryProxy(on) {
+    if (!root.bar || !root.bar.shell || typeof root.bar.shell.updateEntryInline !== "function") return
+    var next = Object.assign({}, root.settings || {})
+    if (on) next.batteryProxy = true
+    else delete next.batteryProxy
+    root.bar.shell.updateEntryInline(root.moduleName, next)
+  }
+
   readonly property bool loadShown: root.hasGpuLoad && root.showLoad
   readonly property bool ringShown: root.showModels && root.modelsFraction > 0
   readonly property int meterCount: (root.showCpu ? 1 : 0) + (root.showRam ? 1 : 0) + (root.loadShown ? 1 : 0) + (root.ringShown ? 1 : 0)

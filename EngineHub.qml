@@ -16,7 +16,13 @@ Scope {
 
   // Every widget reads the same shell.json entry, so the first one speaks for all.
   readonly property string gpuSetting: consumers.length > 0 ? String(consumers[0].gpuSetting) : "auto"
+  readonly property bool batteryProxy: consumers.length > 0 && consumers[0].batteryProxy === true
   readonly property string engine: Qt.resolvedUrl("bin/engine").toString().replace(/^file:\/\//, "")
+
+  // Hybrid laptops only: have the engine check the runtimes again (it saves the result).
+  function refresh() {
+    if (collector.running) collector.write("refresh\n")
+  }
 
   function attach(widget) {
     if (consumers.indexOf(widget) < 0) consumers = consumers.concat([widget])
@@ -29,9 +35,12 @@ Scope {
   // and the runtimes' local APIs, and streams a JSON snapshot every two seconds.
   Process {
     id: collector
-    // --gpu points every number in the snapshot at the picked card.
-    command: hub.gpuSetting !== "" && hub.gpuSetting !== "auto"
-      ? [hub.engine, "--gpu", hub.gpuSetting] : [hub.engine]
+    stdinEnabled: true
+    // --gpu points every number in the snapshot at the picked card; --battery-proxy
+    // reads the runtimes through BatteryProxy's ports.
+    command: [hub.engine]
+      .concat(hub.gpuSetting !== "" && hub.gpuSetting !== "auto" ? ["--gpu", hub.gpuSetting] : [])
+      .concat(hub.batteryProxy ? ["--battery-proxy"] : [])
     stdout: SplitParser {
       onRead: function(line) {
         try {
@@ -56,7 +65,9 @@ Scope {
       quickRestart.start()
     }
   }
-  onGpuSettingChanged: {
+  onGpuSettingChanged: hub.restartEngine()
+  onBatteryProxyChanged: hub.restartEngine()
+  function restartEngine() {
     if (consumers.length === 0) return
     if (collector.running) { stopped = true; collector.running = false }
     else quickRestart.start()

@@ -1,0 +1,85 @@
+# vLLM: started on the first model call, stopped when idle. Startup takes tens
+# of seconds.
+
+id = "vllm"
+label = "vLLM"
+
+[proxy]
+# BatteryProxy, when it is on in Settings.
+host = "127.0.0.1"
+port = 9000
+
+[upstream]
+# Where vllm serve listens (its official port): required_args passes this port,
+# replacing the user's.
+host = "127.0.0.1"
+port = 8000
+probe = "/health"
+
+[engine]
+command = ["vllm", "serve"]
+# vLLM has no default config file: add your vllm serve settings to this YAML
+# (https://docs.vllm.ai/en/latest/configuration/serve_args.html).
+required_args = ["--config", "~/vllm/config.yaml", "--port", "{upstream.port}"]
+
+[wake]
+# Requests that start vLLM.
+methods = ["POST", "WS"]
+paths = [
+    "/v1/chat/completions",
+    "/v1/chat/completions/batch",
+    "/v1/completions",
+    "/v1/responses",
+    "/v1/embeddings",
+    "/pooling",
+    "/classify",
+    "/score",
+    "/v1/score",
+    "/rerank",
+    "/v1/rerank",
+    "/v1/audio/transcriptions",
+    "/v1/audio/translations",
+    "/v1/realtime",
+    "/invocations",
+]
+unknown = "wake"
+
+[quiet]
+# Answered without starting vLLM.
+paths = ["/health", "/version", "/metrics", "/load", "/v1/models"]
+max_latency_ms = 500
+needs_engine = ["/tokenize", "/detokenize", "/tokenizer_info", "/is_sleeping"]
+# Last answer kept for while the runtime is down.
+remember = ["/version"]
+
+[quiet.synthesize]
+"/health" = { status = "stopped" }
+"/v1/models" = { object = "list", data = [] }
+
+[block]
+# Never forwarded.
+paths = [
+    "/sleep",
+    "/wake_up",
+    "/release_kv_cache_memory",
+    "/collective_rpc",
+    "/server_info",
+]
+
+[lifecycle]
+mode = "child"                                             # child | systemd-user | external
+unit = ""                                                  # only with systemd-user
+process_group = true
+start_timeout_ms = 300000
+stop_timeout_ms = 20000
+on_proxy_exit = "stop"
+verify = ["process_gone", "port_closed", "runtime_status"]
+on_verify_fail = "warn"
+
+[idle]
+after = "90s"
+action = "stop"       # stop | nothing
+count_inflight = true
+
+[prewarm]
+mode = "off" # off | on_ac | always

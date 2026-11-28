@@ -1,0 +1,97 @@
+# llama.cpp (llama-server): started on the first model call, stopped when idle.
+
+id = "llamacpp"
+label = "llama.cpp"
+
+[proxy]
+# BatteryProxy, when it is on in Settings.
+host = "127.0.0.1"
+port = 9080
+
+[upstream]
+# Where llama-server listens (its official port): required_args passes this port,
+# replacing the user's.
+host = "127.0.0.1"
+port = 8080
+probe = "/health"
+
+[engine]
+command = ["llama-server"] # or the absolute path to the binary
+# A bare flag is added unless the user already passes it or its --no- form;
+# a flag with a value replaces the user's own. {section.key} takes that value
+# from this file.
+required_args = ["--metrics", "--slots", "--port", "{upstream.port}"]
+
+[wake]
+# Requests that start llama-server.
+methods = ["POST", "WS"]
+paths = [
+    "/completion",
+    "/completions",
+    "/v1/completions",
+    "/chat/completions",
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/messages/count_tokens",
+    "/responses",
+    "/v1/responses",
+    "/chat/completions/input_tokens",
+    "/v1/chat/completions/input_tokens",
+    "/responses/input_tokens",
+    "/v1/responses/input_tokens",
+    "/embedding",
+    "/embeddings",
+    "/v1/embeddings",
+    "/rerank",
+    "/reranking",
+    "/v1/rerank",
+    "/v1/reranking",
+    "/infill",
+    "/tokenize",
+    "/detokenize",
+    "/apply-template",
+    "/tts",
+    "/v1/audio/speech",
+    "/v1/audio/transcriptions",
+    "/v1/realtime",
+    "/lora-adapters",
+    "/models/load",
+]
+unknown = "wake"
+unload_paths = ["/models/unload", "/api/models/unload"]
+
+[quiet]
+# Answered without starting llama-server.
+paths = [
+    "/health",
+    "/v1/health",
+    "/props",
+    "/models",
+    "/v1/models",
+    "/models/sse",
+    "/metrics",
+    "/slots",
+    "/running",
+]
+max_latency_ms = 500
+
+[quiet.synthesize]
+"/health" = { status = "ok" }
+"/props" = {}
+"/metrics" = ""
+"/slots" = []
+
+[lifecycle]
+mode = "child"                                             # child | systemd-user | external
+unit = ""                                                  # only with systemd-user, e.g. "llama-router.service"
+process_group = true
+start_timeout_ms = 120000
+stop_timeout_ms = 10000
+on_proxy_exit = "stop"
+verify = ["process_gone", "port_closed", "runtime_status"]
+on_verify_fail = "warn"
+
+[idle]
+after = "90s"
+action = "stop"       # stop | nothing
+count_inflight = true

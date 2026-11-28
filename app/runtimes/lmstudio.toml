@@ -1,0 +1,68 @@
+# LM Studio: after the idle timeout, models are unloaded and the server and
+# daemon stopped; they come back on the first model call.
+
+id = "lmstudio"
+label = "LM Studio"
+
+[proxy]
+# BatteryProxy, when it is on in Settings.
+host = "127.0.0.1"
+port = 9234
+
+[upstream]
+host = "127.0.0.1"
+port = 1234          # LM Studio's server port (official)
+probe = "cli_status"
+
+[engine]
+command = ["lms"]    # or ~/.lmstudio/bin/lms
+auth = "passthrough"
+
+[wake]
+# Requests that start LM Studio.
+methods = ["POST"]
+paths = [
+    "/api/v1/chat",
+    "/api/v1/models/load",
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/embeddings",
+    "/v1/responses",
+    "/v1/messages",
+    "/api/v0/chat/completions",
+    "/api/v0/completions",
+    "/api/v0/embeddings",
+]
+unknown = "wake"
+unload_paths = ["/api/v1/models/unload"]
+
+[quiet]
+# Answered without starting LM Studio.
+paths = [
+    "/api/v1/models",
+    "/v1/models",
+    "/api/v0/models",
+    "/api/v0/models/{model}",
+    "/api/v1/models/download",
+    "/api/v1/models/download/status",
+]
+max_latency_ms = 500
+
+[quiet.synthesize]
+"/api/v1/models" = { models = [] }
+"/v1/models" = { object = "list", data = [] }
+
+[lifecycle]
+mode = "daemon"                                                                 # daemon | external
+start = [["lms", "daemon", "up"], ["lms", "server", "start"]]
+stop = [["lms", "server", "stop"], ["lms", "daemon", "down"]]
+start_timeout_ms = 60000
+stop_timeout_ms = 15000
+verify = ["cli_status", "port_closed", "runtime_status"]
+on_verify_fail = "warn"
+
+[idle]
+after = "90s"
+action = "stop"       # stop | unload | nothing
+count_inflight = true
+unload_first = "api"  # api | cli | none

@@ -1,4 +1,4 @@
-//! Minimal HTTP/1.1 GET against the runtimes' local ports.
+//! Minimal HTTP/1.1 GET (and JSON POST) against the runtimes' local ports.
 //!
 //! Whoever listens on a runtime's port answers, not necessarily the runtime:
 //! replies are capped in size and in total time, headers included, so they can
@@ -21,12 +21,27 @@ fn local(port: u16) -> SocketAddr {
 
 /// Body of a local GET, or None when it fails, is not 2xx, exceeds LIMIT or DEADLINE.
 pub fn get(port: u16, path: &str) -> Option<Vec<u8>> {
+    get_with(port, path, None)
+}
+
+/// Like `get`, sending `Authorization: Bearer <token>` when a token is given.
+pub fn get_with(port: u16, path: &str, bearer: Option<&str>) -> Option<Vec<u8>> {
+    request("GET", port, path, bearer, None)
+}
+
+fn request(method: &str, port: u16, path: &str, bearer: Option<&str>, body: Option<&str>) -> Option<Vec<u8>> {
     let deadline = Instant::now() + DEADLINE;
     let mut stream = TcpStream::connect_timeout(&local(port), TIMEOUT).ok()?;
     stream.set_write_timeout(Some(TIMEOUT)).ok()?;
+    let auth = bearer
+        .filter(|token| !token.contains(['\r', '\n']))
+        .map_or(String::new(), |token| format!("Authorization: Bearer {token}\r\n"));
+    let payload = body
+        .map_or(String::new(), |body| format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
-         Accept: application/json, text/plain\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}{payload}\
+         Accept: application/json, text/plain\r\nConnection: close\r\n\r\n{}",
+        body.unwrap_or_default()
     );
     stream.write_all(request.as_bytes()).ok()?;
 
@@ -96,7 +111,16 @@ fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn json(port: u16, path: &str) -> Option<Value> {
-    serde_json::from_slice(&get(port, path)?).ok()
+    json_with(port, path, None)
+}
+
+pub fn json_with(port: u16, path: &str, bearer: Option<&str>) -> Option<Value> {
+    serde_json::from_slice(&get_with(port, path, bearer)?).ok()
+}
+
+/// JSON reply of a local POST with a JSON body (same limits as `get`).
+pub fn post_json(port: u16, path: &str, body: &Value) -> Option<Value> {
+    serde_json::from_slice(&request("POST", port, path, None, Some(&body.to_string()))?).ok()
 }
 
 pub fn port_open(port: u16) -> bool {

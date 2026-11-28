@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import Quickshell
 import qs.Commons
 import qs.Ui
 import "../components"
@@ -94,25 +95,49 @@ Column {
     width: parent.width
     spacing: Style.space(10)
 
-    Row {
-      spacing: Style.space(12)
-      Button {
+    Item {
+      width: parent.width
+      height: Math.max(headerRow.height, configButton.height)
+
+      Row {
+        id: headerRow
         anchors.verticalCenter: parent.verticalCenter
-        iconText: "\udb80\udc4d"
+        spacing: Style.space(12)
+        Button {
+          anchors.verticalCenter: parent.verticalCenter
+          iconText: "\udb80\udc4d"
+          bordered: false
+          foreground: host.fg
+          fontFamily: host.font
+          tooltipText: host.t("backTip")
+          onClicked: host.settingsOpen = false
+        }
+        Text {
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          text: host.t("settings")
+          color: host.fg
+          font.family: host.font
+          font.pixelSize: Style.font.title
+          font.bold: true
+        }
+      }
+
+      // Opens the user's runtime configuration in the default file manager; scripts/open-config.sh
+      // copies in each preconfigured runtime file the user does not have yet.
+      Button {
+        id: configButton
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        iconText: "\udb81\udf70"  // folder-open
         bordered: false
         foreground: host.fg
         fontFamily: host.font
-        tooltipText: host.t("backTip")
-        onClicked: host.settingsOpen = false
-      }
-      Text {
-        anchors.verticalCenter: parent.verticalCenter
-        textFormat: Text.PlainText
-        text: host.t("settings")
-        color: host.fg
-        font.family: host.font
-        font.pixelSize: Style.font.title
-        font.bold: true
+        tooltipText: host.t("config")
+        onClicked: {
+          host.close()
+          Quickshell.execDetached(["bash", host.hostWidget.scriptDir + "/open-config.sh"])
+        }
       }
     }
 
@@ -271,6 +296,33 @@ Column {
           checked: host.showModels
           onToggled: host.setBarVisible("showModels", !host.showModels)
         }
+      }
+    }
+
+    // BatteryProxy: the runtimes are reached through its own ports (9XXX).
+    Item {
+      width: parent.width
+      height: proxyLabel.implicitHeight + Style.space(6)
+
+      Text {
+        id: proxyLabel
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        width: Style.space(90)
+        textFormat: Text.PlainText
+        text: host.t("proxy")
+        color: host.dim
+        font.family: host.font
+        font.pixelSize: Style.font.caption
+      }
+      SettingCheck {
+        anchors.left: proxyLabel.right
+        anchors.leftMargin: Style.space(10)
+        anchors.verticalCenter: parent.verticalCenter
+        label: "BatteryProxy"
+        tint: host.okColor
+        checked: host.batteryProxy
+        onToggled: host.setBatteryProxy(!host.batteryProxy)
       }
     }
   }

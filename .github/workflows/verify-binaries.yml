@@ -34,7 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           # What the binaries are built from; they must not be older than these.
-          sources=(engine mise.toml scripts/build-engine.sh)
+          sources=(app mise.toml scripts/build-engine.sh)
           strict=0
           [[ $GITHUB_EVENT_NAME == workflow_dispatch || $GITHUB_REF == refs/tags/* ]] && strict=1
           # Use the signed attestation committed beside the binaries; older commits have none.

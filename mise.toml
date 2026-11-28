@@ -18,7 +18,7 @@ run = 'scripts/version.sh {{usage.version}}'
 
 [tasks.licenses]
 description = "Regenerate licenses/THIRD-PARTY.txt from the crates linked into bin/engine"
-run = "cargo about generate --locked --fail -m engine/Cargo.toml engine/about.hbs -o licenses/THIRD-PARTY.txt"
+run = "cargo about generate --locked --fail -m app/Cargo.toml app/about.hbs -o licenses/THIRD-PARTY.txt"
 
 [tasks.snapshot]
 description = "Print one snapshot from bin/engine"

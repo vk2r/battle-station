@@ -28,6 +28,18 @@ Panel {
   // Runtimes this machine has: installed, or running even if the install check missed it.
   readonly property var foundRuntimes: runtimes.filter(function(runtime) { return runtime.running || runtime.installed !== false })
   readonly property bool hasRuntimes: foundRuntimes.length > 0
+  // Hybrid-graphics laptop: the runtimes list is saved, and Refresh checks it again.
+  readonly property bool hybrid: stats.hybrid === true
+  readonly property var validated: stats.validated
+  property bool refreshing: false
+  function refreshRuntimes() {
+    refreshing = true
+    refreshGuard.restart()
+    EngineHub.refresh()
+  }
+  // The new check shows up as a new validation time; the timer covers one in the same second.
+  onValidatedChanged: refreshing = false
+  Timer { id: refreshGuard; interval: 4000; onTriggered: root.refreshing = false }
   readonly property color fg: Color.popups.text
   readonly property color dim: Qt.darker(fg, 1.45)
   readonly property string font: root.bar ? root.bar.fontFamily : Style.font.family
@@ -51,10 +63,10 @@ Panel {
     return bytes >= 1073741824 ? root.gib(bytes) + " GiB" : Math.round(bytes / 1048576) + " MiB"
   }
   function runtimeState(runtime) {
-    if (!runtime.running) return runtime.installed === false ? t("notInstalled") : t("stopped")
+    // Asleep: BatteryProxy starts it on the next model call.
+    if (!runtime.running) return t(runtime.asleep ? "proxyAsleep" : "stopped")
     var resident = runtime.models.filter(function(model) { return model.state !== "sleeping" }).length
     if (resident) return tn("modelsLoaded", resident)
-    if (runtime.models.length) return t("modelSleeping")
     return t("runningNoModel")
   }
   function stateName(state) {
@@ -88,6 +100,12 @@ Panel {
   readonly property bool showLoad: root.hostWidget ? root.hostWidget.showLoad : true
   readonly property bool showModels: root.hostWidget ? root.hostWidget.showModels : true
   function setBarVisible(key, on) { if (root.hostWidget) root.hostWidget.setBarVisible(key, on) }
+  readonly property bool batteryProxy: root.hostWidget ? root.hostWidget.batteryProxy : false
+  function setBatteryProxy(on) { if (root.hostWidget) root.hostWidget.setBatteryProxy(on) }
+  // Colours for the runtime cards' Ready box: a fixed green, since some themes set their
+  // green to a yellow, and the theme's yellow level.
+  readonly property color okColor: "#9cba64"
+  readonly property color warnColor: root.hostWidget ? root.hostWidget.levelPalette.yellow : Color.accent
 
   function open() { root.controller.show() }
   function close() { root.controller.hide(); root.settingsOpen = false }

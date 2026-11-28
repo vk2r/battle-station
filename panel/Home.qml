@@ -229,7 +229,9 @@ Column {
         label: host.t("load")
         // The engine sends the followed card's brand colour; stock when it has none.
         tint: host.gpu.color || host.fg
-        detail: [host.gpu.temp ? Math.round(host.gpu.temp) + " °C" : "", host.gpu.power ? Math.round(host.gpu.power) + " W" : ""]
+        // A hybrid laptop's dGPU in runtime suspend: the engine leaves it closed.
+        detail: host.gpu.asleep ? host.t("gpuAsleep")
+          : [host.gpu.temp ? Math.round(host.gpu.temp) + " °C" : "", host.gpu.power ? Math.round(host.gpu.power) + " W" : ""]
           .filter(function(part) { return part !== "" }).join(" · ")
         fraction: (host.gpu.busy || 0) / 100
       }
@@ -423,26 +425,54 @@ Column {
     font.pixelSize: Style.font.caption
   }
   // Air between the VRAM split and the runtimes; with no runtime installed
-  // the whole section disappears.
-  Item { width: 1; height: Style.space(3); visible: host.hasRuntimes }
-  PanelSectionHeader {
+  // the whole section disappears (except on hybrid laptops, which keep Refresh).
+  Item { width: 1; height: Style.space(3); visible: host.hasRuntimes || host.hybrid }
+  // Title left, Refresh right (hybrid-graphics laptops only).
+  Item {
     x: page.inset
     width: parent.width - 2 * page.inset
-    text: host.t("runtimes").toUpperCase(); foreground: host.fg; fontFamily: host.font; visible: host.hasRuntimes
+    height: Math.max(runtimesHeader.implicitHeight, refreshButton.visible ? refreshButton.height : 0)
+    visible: host.hasRuntimes || host.hybrid
+
+    PanelSectionHeader {
+      id: runtimesHeader
+      anchors.verticalCenter: parent.verticalCenter
+      width: parent.width - (refreshButton.visible ? refreshButton.width + Style.space(8) : 0)
+      text: host.t("runtimes").toUpperCase(); foreground: host.fg; fontFamily: host.font
+    }
+    Button {
+      id: refreshButton
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      visible: host.hybrid
+      text: host.t("refresh")
+      // Always drawn as the kit draws a button under the cursor: border and fill.
+      borderSpec: Border.controlSpec("hover-cursor", host.fg, Color.accent)
+      background: Style.hoverFillFor(host.fg, Color.accent)
+      foreground: host.fg
+      fontFamily: host.font
+      fontSize: Style.font.caption
+      horizontalPadding: Style.space(6)
+      verticalPadding: Style.space(2)
+      enabled: !host.refreshing
+      opacity: host.refreshing ? 0.5 : 1
+      tooltipText: host.t("refreshTip")
+      onClicked: host.refreshRuntimes()
+    }
   }
 
   Repeater {
     model: host.hasRuntimes ? host.foundRuntimes : []
-    // A running runtime sits in a card; a stopped or missing one stays flat.
+    // Every runtime sits in its own card, running or not.
     delegate: Rectangle {
       id: card
       required property var modelData
-      readonly property real pad: modelData.running ? Style.space(8) : 0
+      readonly property real pad: Style.space(8)
       x: page.inset
       width: page.width - 2 * page.inset
       height: block.implicitHeight + 2 * pad
-      color: modelData.running ? Qt.rgba(host.fg.r, host.fg.g, host.fg.b, 0.04) : "transparent"
-      border.width: modelData.running ? 1 : 0
+      color: Qt.rgba(host.fg.r, host.fg.g, host.fg.b, 0.04)
+      border.width: 1
       border.color: Qt.rgba(host.fg.r, host.fg.g, host.fg.b, 0.2)
 
       Column {
@@ -456,147 +486,190 @@ Column {
 
         Item {
           width: parent.width
-          height: runtimeName.height
-          Rectangle {
-            id: dot
-            anchors.verticalCenter: parent.verticalCenter
-            width: Style.space(8); height: width; radius: width / 2
-            color: block.loaded ? Color.accent : (block.modelData.running ? host.dim : "transparent")
-            border.width: 1
-            border.color: block.loaded ? Color.accent : host.dim
-          }
+          height: Math.max(runtimeName.height, readyBox.height)
           Text {
             textFormat: Text.PlainText
             id: runtimeName
-            anchors.left: dot.right
-            anchors.leftMargin: Style.space(8)
             text: block.modelData.name
             color: host.fg
             font.family: host.font
             font.pixelSize: Style.font.body
             font.bold: block.loaded
           }
-          Text {
-            textFormat: Text.PlainText
+          // A box with the runtime's state. Running, it says where the panel reaches it:
+          // green through BatteryProxy, yellow straight on its official port. Asleep
+          // (BatteryProxy wakes it on the next call) is green too; stopped is grey.
+          Button {
+            id: readyBox
+            readonly property bool asleep: !block.modelData.running && !!block.modelData.asleep
+            readonly property bool stopped: !block.modelData.running && !asleep
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            text: host.runtimeState(block.modelData)
-            color: block.loaded ? Color.accent : host.dim
-            font.family: host.font
-            font.pixelSize: Style.font.caption
+            readonly property color tint: stopped ? host.dim : block.modelData.proxied || asleep ? host.okColor : host.warnColor
+            text: !block.modelData.running || block.loaded ? host.runtimeState(block.modelData) : host.t("ready")
+            iconText: stopped ? "\udb81\udcdb" : asleep ? "\udb81\udcb2" : block.modelData.proxied ? "\udb81\udce1" : "\udb83\ude74"  // stop : sleep : swap-horizontal : arrow-left-right-bold
+            borderSpec: Border.controlSpec("hover-cursor", tint, tint)
+            background: Qt.rgba(tint.r, tint.g, tint.b, 0.12)
+            foreground: tint
+            fontFamily: host.font
+            fontSize: Style.font.caption
+            iconSize: Style.font.caption
+            horizontalPadding: Style.space(6)
+            verticalPadding: Style.space(2)
+            tooltipText: String(block.modelData.port)
           }
         }
 
-        Repeater {
-          model: block.modelData.models
-          delegate: Column {
-            id: modelBlock
-            required property var modelData
-            readonly property bool hasUsage: modelData.context_used !== undefined && modelData.context_used !== null && modelData.context > 0
-            width: block.width
-            spacing: Style.space(6)
-            Text {
-              textFormat: Text.PlainText
-              width: parent.width
-              leftPadding: Style.space(16)
-              elide: Text.ElideMiddle
-              text: modelBlock.modelData.name
-                + (modelBlock.modelData.context && !modelBlock.hasUsage ? "  ·  " + host.ctx(modelBlock.modelData.context) : "")
-                + (modelBlock.modelData.state && modelBlock.modelData.state !== "loaded" ? "  ·  " + host.stateName(modelBlock.modelData.state) : "")
-              color: host.fg
-              font.family: host.font
-              font.pixelSize: Style.font.caption
-            }
-            // Tokens in the context window, and the VRAM llama.cpp reserved for it (KV cache).
-            Item {
-              visible: modelBlock.hasUsage
-              x: Style.space(16)
-              width: parent.width - x
-              height: visible ? Math.max(contextLabel.height, contextValue.height) + Style.space(16) + Style.space(4) : 0
-              readonly property real fraction: modelBlock.hasUsage ? modelBlock.modelData.context_used / modelBlock.modelData.context : 0
-              Text {
-                textFormat: Text.PlainText
-                id: contextLabel
-                text: host.t("context")
-                  + (modelBlock.modelData.context_memory
-                    ? " · " + host.mib(modelBlock.modelData.context_memory * parent.fraction)
-                      + " / " + host.mib(modelBlock.modelData.context_memory)
-                    : "")
-                color: host.dim
-                font.family: host.font
-                font.pixelSize: Style.font.caption
-              }
-              Text {
-                textFormat: Text.PlainText
-                id: contextValue
-                anchors.right: parent.right
-                text: host.t("tokensPct", [host.tokens(modelBlock.modelData.context_used), host.tokens(modelBlock.modelData.context), Math.round(parent.fraction * 100)])
-                color: parent.fraction >= 0.9 ? host.levelColor(parent.fraction) : host.fg
-                font.family: host.font
-                font.pixelSize: Style.font.caption
-              }
-              SegmentBar {
-                anchors.bottom: parent.bottom
-                // Air between this bar and the Output one below it.
-                anchors.bottomMargin: Style.space(4)
-                width: parent.width
-                fraction: parent.fraction
-              }
-            }
-
-            // Tokens generated for the reply in progress (or the last one)
-            // and the most it may produce (n_predict), from llama.cpp's slots.
-            Item {
-              visible: (modelBlock.modelData.output_limit || 0) > 0
-              x: Style.space(16)
-              width: parent.width - x
-              height: visible ? Math.max(outputLabel.height, outputValue.height) + Style.space(16) : 0
-              readonly property real fraction: modelBlock.modelData.output_limit ? (modelBlock.modelData.output_used || 0) / modelBlock.modelData.output_limit : 0
-              Text {
-                textFormat: Text.PlainText
-                id: outputLabel
-                text: host.t("output")
-                color: host.dim
-                font.family: host.font
-                font.pixelSize: Style.font.caption
-              }
-              Text {
-                textFormat: Text.PlainText
-                id: outputValue
-                anchors.right: parent.right
-                text: host.t(modelBlock.modelData.generating ? "outGenerating" : "outLastReply",
-                  [host.tokens(modelBlock.modelData.output_used), host.tokens(modelBlock.modelData.output_limit), Math.round(parent.fraction * 100)])
-                color: parent.fraction >= 0.9 ? host.levelColor(parent.fraction) : host.fg
-                font.family: host.font
-                font.pixelSize: Style.font.caption
-              }
-              SegmentBar {
-                anchors.bottom: parent.bottom
-                width: parent.width
-                fraction: parent.fraction
-              }
-            }
-          }
-        }
-
-        Text {
-          textFormat: Text.PlainText
-          visible: block.modelData.running
+        // Loaded models, with more air between them than inside each one.
+        Column {
           width: block.width
-          leftPadding: Style.space(16)
+          spacing: Style.space(14)
+          visible: block.modelData.models.length > 0
+          Repeater {
+            model: block.modelData.models
+            delegate: Column {
+              id: modelBlock
+              required property var modelData
+              readonly property bool hasUsage: modelData.context_used !== undefined && modelData.context_used !== null && modelData.context > 0
+              width: block.width
+              spacing: Style.space(6)
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                elide: Text.ElideMiddle
+                text: modelBlock.modelData.name
+                  + (modelBlock.modelData.context && !modelBlock.hasUsage ? "  ·  " + host.ctx(modelBlock.modelData.context) : "")
+                  + (modelBlock.modelData.state && modelBlock.modelData.state !== "loaded" ? "  ·  " + host.stateName(modelBlock.modelData.state) : "")
+                color: host.fg
+                font.family: host.font
+                font.pixelSize: Style.font.caption
+              }
+              // Tokens in the context window, and the VRAM llama.cpp reserved for it (KV cache).
+              Item {
+                visible: modelBlock.hasUsage
+                width: parent.width
+                height: visible ? Math.max(contextLabel.height, contextValue.height) + Style.space(16) + Style.space(4) : 0
+                readonly property real fraction: modelBlock.hasUsage ? modelBlock.modelData.context_used / modelBlock.modelData.context : 0
+                Text {
+                  textFormat: Text.PlainText
+                  id: contextLabel
+                  text: host.t("context")
+                    + (modelBlock.modelData.context_memory
+                      ? " · " + host.mib(modelBlock.modelData.context_memory * parent.fraction)
+                        + " / " + host.mib(modelBlock.modelData.context_memory)
+                      : "")
+                  color: host.dim
+                  font.family: host.font
+                  font.pixelSize: Style.font.caption
+                }
+                Text {
+                  textFormat: Text.PlainText
+                  id: contextValue
+                  anchors.right: parent.right
+                  text: host.t("tokensPct", [host.tokens(modelBlock.modelData.context_used), host.tokens(modelBlock.modelData.context), Math.round(parent.fraction * 100)])
+                  color: parent.fraction >= 0.9 ? host.levelColor(parent.fraction) : host.fg
+                  font.family: host.font
+                  font.pixelSize: Style.font.caption
+                }
+                SegmentBar {
+                  anchors.bottom: parent.bottom
+                  // Air between this bar and the Output one below it.
+                  anchors.bottomMargin: Style.space(4)
+                  width: parent.width
+                  fraction: parent.fraction
+                }
+              }
+
+              // Tokens generated for the reply in progress (or the last one)
+              // and the most it may produce (n_predict), from llama.cpp's slots.
+              Item {
+                // Without a limit (vLLM does not know it until the reply ends) only while generating.
+                visible: (modelBlock.modelData.output_limit || 0) > 0 || (modelBlock.modelData.generating === true && modelBlock.modelData.output_used !== undefined)
+                width: parent.width
+                height: visible ? Math.max(outputLabel.height, outputValue.height) + Style.space(16) : 0
+                readonly property bool limited: (modelBlock.modelData.output_limit || 0) > 0
+                readonly property real fraction: modelBlock.modelData.output_limit ? (modelBlock.modelData.output_used || 0) / modelBlock.modelData.output_limit : 0
+                // Tokens per second: live while generating, else the last reply's.
+                readonly property real speed: modelBlock.modelData.speed ? Number(modelBlock.modelData.generating ? modelBlock.modelData.speed.now : modelBlock.modelData.speed.last) || 0 : 0
+                Text {
+                  textFormat: Text.PlainText
+                  id: outputLabel
+                  text: host.t("output")
+                  color: host.dim
+                  font.family: host.font
+                  font.pixelSize: Style.font.caption
+                }
+                Text {
+                  textFormat: Text.PlainText
+                  id: outputValue
+                  anchors.right: parent.right
+                  text: (parent.limited
+                    ? host.t(modelBlock.modelData.generating ? "outGenerating" : "outLastReply",
+                        [host.tokens(modelBlock.modelData.output_used), host.tokens(modelBlock.modelData.output_limit), Math.round(parent.fraction * 100)])
+                    : host.t("outGeneratingOpen", [host.tokens(modelBlock.modelData.output_used)]))
+                    + (Math.round(parent.speed) >= 1 ? " · " + host.t("tokSpeed", [Math.round(parent.speed)]) : "")
+                  color: parent.fraction >= 0.9 ? host.levelColor(parent.fraction) : host.fg
+                  font.family: host.font
+                  font.pixelSize: Style.font.caption
+                }
+                SegmentBar {
+                  visible: parent.limited
+                  anchors.bottom: parent.bottom
+                  width: parent.width
+                  fraction: parent.fraction
+                }
+              }
+            }
+          }
+        }
+
+        // Rule above the usage line, like the one over the footer.
+        PanelSeparator { width: block.width; foreground: host.fg }
+        // Usage on the left (every card; a stopped runtime reads 0), and on
+        // the right a Detach that unloads only this runtime's models, shown
+        // only with more than one card (with one, the footer Detach does it).
+        Item {
+          width: block.width
+          height: Math.max(usageLine.implicitHeight, cardDetach.visible ? cardDetach.height : 0)
+        Text {
+          id: usageLine
+          textFormat: Text.PlainText
+          anchors.verticalCenter: parent.verticalCenter
+          width: parent.width - (cardDetach.visible ? cardDetach.width + Style.space(8) : 0)
           wrapMode: Text.WordWrap
+          // With BatteryProxy on, the proxy's own usage instead of the runtime's.
+          readonly property var usage: block.modelData.proxied && block.modelData.proxy ? block.modelData.proxy : block.modelData
           text: [
-            (block.modelData.vram || 0) > 0
-              ? host.t("rtVram", [host.mib(block.modelData.vram)])
-                + ((block.modelData.spilled || 0) > 268435456 ? " " + host.t("rtInRam", [host.gib(block.modelData.spilled)]) : "")
+            (usage.vram || 0) > 0
+              ? host.t("rtVram", [host.mib(usage.vram)])
+                + ((usage.spilled || 0) > 268435456 ? " " + host.t("rtInRam", [host.gib(usage.spilled)]) : "")
               : "",
-            "CPU " + host.pct(block.modelData.cpu),
-            host.t("rtRam", [host.mib(block.modelData.memory)])
+            "CPU " + host.pct(usage.cpu),
+            host.t("rtRam", [host.mib(usage.memory)])
           ].filter(function(part) { return part !== "" }).join(" · ")
-            + (block.modelData.clients.length ? " · " + block.modelData.clients.join(", ").toUpperCase() : "")
           color: host.dim
           font.family: host.font
           font.pixelSize: Style.font.caption
+        }
+        Button {
+          id: cardDetach
+          visible: host.foundRuntimes.length > 1
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          text: host.t("detach")
+          // Drawn like Refresh: border and fill always on.
+          borderSpec: Border.controlSpec("hover-cursor", host.fg, Color.accent)
+          background: Style.hoverFillFor(host.fg, Color.accent)
+          foreground: host.fg
+          fontFamily: host.font
+          fontSize: Style.font.caption
+          horizontalPadding: Style.space(6)
+          verticalPadding: Style.space(2)
+          enabled: block.modelData.running && block.modelData.models.length > 0
+          opacity: enabled ? 1 : 0.5
+          tooltipText: host.t("freeEngineTip", [block.modelData.name])
+          onClicked: Quickshell.execDetached(["bash", host.hostWidget.scriptDir + "/free-gpu.sh", block.modelData.id])
+        }
         }
       }
     }

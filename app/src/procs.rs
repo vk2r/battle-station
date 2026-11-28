@@ -97,7 +97,12 @@ fn classify(pid: &str, comm: &str, cmdline: &str) -> Option<&'static str> {
     {
         return Some("ollama");
     }
-    if cmdline.contains(".lmstudio") || cmdline.contains("lm-studio") || comm.starts_with("lm-studio") {
+    // The headless daemon is `llmster` with no path in its cmdline; its Node helpers do carry ~/.lmstudio.
+    if cmdline.contains(".lmstudio")
+        || cmdline.contains("lm-studio")
+        || comm.starts_with("lm-studio")
+        || comm == "llmster"
+    {
         return Some("lmstudio");
     }
     if cgroup.contains("llama-server.service") || comm == "llama-server" || LLAMACPP_TOOLS.contains(&comm) {
@@ -121,6 +126,8 @@ pub fn process_table() -> BTreeMap<&'static str, Vec<Proc>> {
         if !matches!(comm.as_str(), "llama-server" | "ollama")
             && !LLAMACPP_TOOLS.contains(&comm.as_str())
             && !comm.starts_with("lm-studio")
+            && comm != "llmster"
+            && !comm.starts_with("node")
             && !maybe_vllm
         {
             continue;
@@ -130,6 +137,9 @@ pub fn process_table() -> BTreeMap<&'static str, Vec<Proc>> {
         }
         let cmdline = cmdline(&pid);
         if comm.starts_with("python") && !cmdline.contains("vllm") {
+            continue;
+        }
+        if comm.starts_with("node") && !cmdline.contains(".lmstudio") {
             continue;
         }
         if let Some(runtime) = classify(&pid, &comm, &cmdline) {
@@ -261,6 +271,32 @@ pub fn clients_by_port(ports: &BTreeMap<&'static str, u16>) -> HashMap<&'static 
     found
 }
 
+/// The process listening on each runtime's port, by runtime id (BatteryProxy's, when it is on).
+pub fn listeners_by_port(ports: &BTreeMap<&'static str, u16>) -> HashMap<&'static str, String> {
+    let wanted: HashMap<u16, &'static str> = ports.iter().map(|(runtime, port)| (*port, *runtime)).collect();
+    let mut inodes = Vec::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        for line in read(table).lines().skip(1) {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 10 || parts[3] != "0A" {
+                continue; // not LISTEN
+            }
+            let local = parts[1].rsplit(':').next().and_then(|port| u16::from_str_radix(port, 16).ok());
+            if let Some(runtime) = local.and_then(|port| wanted.get(&port)) {
+                inodes.push((parts[9].to_string(), *runtime));
+            }
+        }
+    }
+    if inodes.is_empty() {
+        return HashMap::new();
+    }
+    let owners = socket_owners(&inodes.iter().map(|(inode, _)| inode.as_str()).collect());
+    inodes
+        .into_iter()
+        .filter_map(|(inode, runtime)| Some((runtime, owners.get(&inode).filter(|pid| trusted(pid))?.clone())))
+        .collect()
+}
+
 /// The programs that started one-shot llama.cpp tools (they have no socket to trace).
 pub fn tool_clients(processes: &[Proc]) -> Vec<String> {
     let mut found = Vec::new();
@@ -273,4 +309,27 @@ pub fn tool_clients(processes: &[Proc]) -> Vec<String> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listener_on_a_port_is_found() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let found = listeners_by_port(&BTreeMap::from([("llamacpp", port)]));
+        assert_eq!(found.get("llamacpp"), Some(&std::process::id().to_string()));
+        assert!(listeners_by_port(&BTreeMap::from([("vllm", 1)])).is_empty());
+    }
+
+    #[test]
+    fn classify_lmstudio_daemon() {
+        // pid "0" has no /proc entry, so only the name and command line decide
+        assert_eq!(classify("0", "llmster", "llmster"), Some("lmstudio"));
+        let helper = "/home/vk/.lmstudio/.internal/utils/node -e function connectPort(port) {}";
+        assert_eq!(classify("0", "node-MainThread", helper), Some("lmstudio"));
+        assert_eq!(classify("0", "node", "node server.js"), None);
+    }
 }

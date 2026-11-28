@@ -13,8 +13,10 @@ path = "src/main.rs"
 [dependencies]
 # Pinned: bin/liball_smi_amd.so must come from the same all-smi release (see mise.toml).
 all-smi = { version = "=0.27.1", default-features = false }
+libc = "0.2"
 regex = "1"
 serde_json = "1"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [profile.release]
 lto = "thin"

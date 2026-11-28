@@ -38,7 +38,7 @@ omarchy plugin enable io.github.vk2r.battle-station
                                                   one JSON snapshot every 2 s
 ```
 
-- **A small engine does the reading.** `bin/engine` (Rust, source in `engine/`) runs while the widget is loaded and prints one JSON snapshot every two seconds. It uses under 1% of one CPU core and about 30 MiB of RAM.
+- **A small engine does the reading.** `bin/engine` (Rust, source in `app/`) runs while the widget is loaded and prints one JSON snapshot every two seconds. It uses under 1% of one CPU core and about 30 MiB of RAM.
 - **One engine, many views.** `EngineHub.qml` runs a single engine process and shares its snapshots with every bar widget and the panel. This matters with several monitors, where Omarchy builds one bar per screen: they all read the same engine instead of each starting its own.
 - **Hardware comes from the system.** CPU and RAM are read from `/proc`. GPU memory, load, temperature and power come from [all-smi](https://github.com/lablup/all-smi), which also tells the brand of the card.
 - **Runtimes are asked only when they are already running.** The engine queries their local status endpoints on `127.0.0.1` (llama.cpp 8080, Ollama 11434, LM Studio 1234, vLLM 8000) and tells them apart by their systemd unit and executable path. It never starts, stops or reconfigures a runtime, and sends nothing over the network.

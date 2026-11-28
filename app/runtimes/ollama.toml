@@ -1,0 +1,58 @@
+# Ollama: the service stays up; after the idle timeout the models are unloaded.
+
+id = "ollama"
+label = "Ollama"
+
+[proxy]
+# BatteryProxy, when it is on in Settings.
+host = "127.0.0.1"
+port = 9434
+
+[upstream]
+# Where Ollama listens (its official port): its OLLAMA_HOST.
+host = "127.0.0.1"
+port = 11434
+probe = "tcp"
+
+[engine]
+command = ["ollama", "serve"] # only with lifecycle.mode = "child"
+
+[wake]
+# Requests that load a model.
+methods = ["POST"]
+paths = [
+    "/api/generate",
+    "/api/chat",
+    "/api/embed",
+    "/api/embeddings",
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/embeddings",
+    "/v1/responses",
+    "/v1/responses/compact",
+]
+unknown = "wake"
+unload_bodies = ["/api/generate", "/api/chat"]
+
+[quiet]
+# Forwarded without counting as use.
+paths = ["/", "/api/version", "/api/ps", "/api/tags", "/api/show", "/v1/models"]
+max_latency_ms = 500
+# Last answer kept for while the runtime is down.
+remember = ["/api/version", "/api/tags"]
+
+[quiet.synthesize]
+"/api/ps" = { models = [] }
+
+[lifecycle]
+mode = "external"                           # external | systemd-user | child
+unit = "ollama.service"                     # only with systemd-user
+start_timeout_ms = 30000
+stop_timeout_ms = 10000
+verify = ["api_ps_empty", "runtime_status"]
+on_verify_fail = "warn"
+
+[idle]
+after = "90s"
+action = "unload"     # unload | stop | nothing
+count_inflight = true

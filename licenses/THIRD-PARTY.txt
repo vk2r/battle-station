@@ -1,4 +1,4 @@
-Apache License 2.0 (241)
+Apache License 2.0 (243)
 MIT License (71)
 Unicode License v3 (19)
 BSD 3-Clause "New" or "Revised" License (12)
@@ -1296,6 +1296,8 @@ Apache License 2.0
 Used by:
   crc32fast 1.5.2
   hex 0.4.3
+  serde_spanned 1.1.1
+  toml 1.1.5+spec-1.1.0
 
                                  Apache License
                            Version 2.0, January 2004

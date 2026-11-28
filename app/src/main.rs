@@ -17,22 +17,26 @@
 
 mod gpu;
 mod http;
+mod hybrid;
 mod procs;
+mod proxy;
 mod runtimes;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use gpu::Gpu;
+use hybrid::Saved;
 use procs::{clean, read, trusted};
 use runtimes::Runtimes;
 
 const RUNTIMES: [(&str, &str); 4] =
-    [("llamacpp", "llama.cpp"), ("ollama", "Ollama"), ("lmstudio", "LM Studio"), ("vllm", "vLLM")];
+    [("llamacpp", "Llama.cpp"), ("ollama", "Ollama"), ("lmstudio", "LM Studio"), ("vllm", "vLLM")];
 const HALF_GIB: u64 = 512 << 20;
 // /proc reports CPU time in USER_HZ, which Linux fixes at 100 for user space.
 const CLOCK_TICKS: f64 = 100.0;
@@ -40,6 +44,11 @@ const CLOCK_TICKS: f64 = 100.0;
 struct Engine {
     gpu: Gpu,
     runtimes: Runtimes,
+    /// Hybrid-graphics laptop: engines are validated once and kept in a state file, not rescanned.
+    hybrid: bool,
+    saved: Option<Saved>,
+    /// BatteryProxy on (Settings): the runtimes are read through its ports, not their own.
+    proxy_ports: Option<BTreeMap<&'static str, u16>>,
     cpus: f64,
     last_cpu: Option<(u64, u64)>,
     last_ticks: HashMap<String, u64>,
@@ -47,15 +56,52 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(preferred_gpu: Option<String>) -> Self {
+    fn new(preferred_gpu: Option<String>, battery_proxy: bool) -> Self {
+        // BatteryProxy outlives the engine: started while the setting is on, stopped when it is off.
+        if battery_proxy {
+            proxy::ensure_running();
+        } else {
+            proxy::stop_running();
+        }
+        let proxy_ports = battery_proxy.then(|| hybrid::proxy_ports(&hybrid::config_dir(), &hybrid::user_dir()));
+        let mut runtimes = Runtimes::new();
+        if let Some(ports) = &proxy_ports {
+            runtimes.ports.extend(ports.iter().map(|(id, port)| (*id, *port)));
+        }
         Engine {
             gpu: Gpu::new(preferred_gpu.as_deref()),
-            runtimes: Runtimes::new(),
+            runtimes,
+            hybrid: hybrid::is_hybrid(),
+            saved: None,
+            proxy_ports,
             cpus: std::thread::available_parallelism().map_or(1, |cpus| cpus.get()) as f64,
             last_cpu: None,
             last_ticks: HashMap::new(),
             last_time: None,
         }
+    }
+
+    /// Check the engines now and keep the result (hybrid laptops only).
+    fn validate(&mut self) {
+        let saved = hybrid::validate(&Runtimes::scan(), &hybrid::config_dir(), &hybrid::user_dir());
+        // A state file that cannot be written still serves this session.
+        let _ = hybrid::save(&hybrid::state_file(), &saved);
+        self.saved = Some(saved);
+    }
+
+    /// Installed engines: the saved check on a hybrid laptop (validated when there is none), the
+    /// periodic scan everywhere else.
+    fn installed(&mut self) -> HashMap<&'static str, bool> {
+        if !self.hybrid {
+            return self.runtimes.installed(30).clone();
+        }
+        if self.saved.is_none() {
+            self.saved = hybrid::load(&hybrid::state_file());
+        }
+        if self.saved.is_none() {
+            self.validate();
+        }
+        self.saved.as_ref().map(Saved::available).unwrap_or_default()
     }
 
     fn system_stats(&mut self) -> Value {
@@ -92,12 +138,24 @@ impl Engine {
         json!({"cpu": cpu, "cores": cores, "mem_used": used, "mem_total": total})
     }
 
+    /// CPU ticks `pid` used since the last snapshot (0 on the first), remembering the new count.
+    fn tick_delta(&mut self, pid: &str, elapsed: Option<f64>) -> u64 {
+        let current = procs::ticks(pid);
+        let used = match (elapsed, self.last_ticks.get(pid)) {
+            (Some(_), Some(last)) => current.saturating_sub(*last),
+            _ => 0,
+        };
+        self.last_ticks.insert(pid.to_string(), current);
+        used
+    }
+
     fn snapshot(&mut self) -> Value {
+        self.gpu.refresh();
         let now = Instant::now();
         let elapsed = self.last_time.map(|last| now.duration_since(last).as_secs_f64());
         self.last_time = Some(now);
         let groups = procs::process_table();
-        if let Some(vllm) = groups.get("vllm") {
+        if let Some(vllm) = groups.get("vllm").filter(|_| self.proxy_ports.is_none()) {
             let port = runtimes::vllm_port(vllm);
             self.runtimes.ports.insert("vllm", port);
         }
@@ -109,32 +167,63 @@ impl Engine {
             }
         }
         let gpu_vram = self.gpu.process_vram();
-        let installed = self.runtimes.installed(30).clone();
+        let installed = self.installed();
         let mut seen = HashSet::new();
         let mut runtimes = Vec::new();
+        // BatteryProxy on: the process on each proxy port, whose usage the cards show.
+        // One process may serve every port: its CPU ticks are read once per snapshot.
+        let proxies = match &self.proxy_ports {
+            Some(ports) => procs::listeners_by_port(ports),
+            None => HashMap::new(),
+        };
+        let mut proxy_ticks: HashMap<String, u64> = HashMap::new();
+        for pid in proxies.values() {
+            if !proxy_ticks.contains_key(pid) {
+                let used = self.tick_delta(pid, elapsed);
+                proxy_ticks.insert(pid.clone(), used);
+                seen.insert(pid.clone());
+            }
+        }
         for (runtime, name) in RUNTIMES {
             let processes = groups.get(runtime).map_or(&[][..], Vec::as_slice);
             let (mut ticks, mut pss, mut vram, mut spilled) = (0u64, 0u64, 0u64, 0u64);
             for process in processes {
                 seen.insert(process.pid.clone());
-                let current = procs::ticks(&process.pid);
-                if let (Some(_), Some(last)) = (elapsed, self.last_ticks.get(&process.pid)) {
-                    ticks += current.saturating_sub(*last);
-                }
-                self.last_ticks.insert(process.pid.clone(), current);
+                ticks += self.tick_delta(&process.pid, elapsed);
                 pss += procs::pss(&process.pid);
                 vram += gpu_vram.get(&process.pid).copied().unwrap_or(0);
                 spilled += self.gpu.spilled(&process.pid);
             }
+            let proxy = self.proxy_ports.is_some().then(|| {
+                let pid = proxies.get(runtime).map(String::as_str).unwrap_or_default();
+                let ticks = proxy_ticks.get(pid).copied().unwrap_or(0);
+                json!({
+                    "running": !pid.is_empty(),
+                    "cpu": elapsed.map(|elapsed| round1(100.0 * ticks as f64 / CLOCK_TICKS / elapsed / self.cpus)),
+                    "memory": if pid.is_empty() { 0 } else { procs::pss(pid) },
+                    "vram": gpu_vram.get(pid).copied().unwrap_or(0),
+                })
+            });
+            // Down, with BatteryProxy ready to start it on the next model call.
+            let asleep = processes.is_empty()
+                && proxies.contains_key(runtime)
+                && self.proxy_ports.as_ref().and_then(|ports| ports.get(runtime)).is_some_and(|port| {
+                    http::json(*port, "/battlestation/status").is_some_and(|status| status["asleep"] == true)
+                });
             let cpu = elapsed.map(|elapsed| round1(100.0 * ticks as f64 / CLOCK_TICKS / elapsed / self.cpus));
             let models = self.runtimes.models(runtime, processes);
             runtimes.push(json!({
-                "id": runtime, "name": name, "running": !processes.is_empty(),
+                "id": runtime, "name": name, "running": !processes.is_empty(), "asleep": asleep,
                 "installed": !processes.is_empty() || installed.get(runtime).copied().unwrap_or(true),
                 "processes": processes.len(), "cpu": cpu,
                 "memory": pss, "vram": vram, "models": models,
                 // Asked for VRAM but evicted to system RAM: the GPU is overcommitted.
                 "spilled": spilled,
+                // Where the panel reads it: BatteryProxy's port, or the runtime's own.
+                "port": self.runtimes.ports.get(runtime),
+                "proxied": self.proxy_ports.as_ref().is_some_and(|ports| ports.contains_key(runtime)),
+                // BatteryProxy's own usage, shown on the card instead of the runtime's.
+                "proxy": proxy,
                 "clients": clients.get(runtime).cloned().unwrap_or_default(),
             }));
         }
@@ -166,6 +255,9 @@ impl Engine {
             "gpus": self.gpu.list(),
             "system": self.system_stats(),
             "active": active,
+            // Hybrid-graphics laptop, and when its engines were last validated (Unix time).
+            "hybrid": self.hybrid,
+            "validated": self.saved.as_ref().filter(|_| self.hybrid).map(|saved| saved.validated),
             "llm_vram": llm_vram,
             "llm_spilled": runtimes.iter().map(|runtime| runtime["spilled"].as_u64().unwrap_or(0)).sum::<u64>(),
             // Everything else on the GPU: desktop compositor, shell, browser, driver.
@@ -212,14 +304,24 @@ fn primary(runtime: &Value) -> Value {
 }
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("proxy") => return proxy::main(),
+        Some("detach") => {
+            std::process::exit(if proxy::detach_main(std::env::args().nth(2).as_deref()) { 0 } else { 1 });
+        }
+        _ => {}
+    }
     let mut once = false;
     let mut preferred_gpu = None;
+    let mut battery_proxy = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--once" => once = true,
             // The GPU the panel picked in its settings; an unknown id falls back to auto.
             "--gpu" => preferred_gpu = args.next(),
+            // BatteryProxy is on in the panel's settings.
+            "--battery-proxy" => battery_proxy = true,
             _ => {}
         }
     }
@@ -227,10 +329,23 @@ fn main() {
     let interval = Duration::from_secs_f64(interval.max(0.2));
     // A panic inside a snapshot is reported as an error line, not on stderr.
     std::panic::set_hook(Box::new(|_| {}));
-    let mut engine = Engine::new(preferred_gpu);
+    let mut engine = Engine::new(preferred_gpu, battery_proxy);
     let _ = catch_unwind(AssertUnwindSafe(|| engine.snapshot())); // prime CPU counters
     std::thread::sleep(if once { Duration::from_millis(500) } else { interval.min(Duration::from_secs(1)) });
     let stdout = std::io::stdout();
+    // The panel's Refresh button writes a line on stdin. The sender stays here so the receiver
+    // never disconnects: when the panel closes stdin the loop just keeps its normal pace.
+    let (commands, requests) = mpsc::channel::<String>();
+    if !once && engine.hybrid {
+        let commands = commands.clone();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lines().map_while(Result::ok) {
+                if commands.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+    }
     loop {
         let line = match catch_unwind(AssertUnwindSafe(|| engine.snapshot())) {
             Ok(snapshot) => snapshot.to_string(),
@@ -252,6 +367,12 @@ fn main() {
         if once {
             return;
         }
-        std::thread::sleep(interval);
+        // A Refresh request cuts the wait short: validate, then answer with a fresh snapshot.
+        if let Ok(request) = requests.recv_timeout(interval) {
+            if request.trim() == "refresh" {
+                engine.validate();
+            }
+            while requests.try_recv().is_ok() {}
+        }
     }
 }
