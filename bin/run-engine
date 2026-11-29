@@ -90,7 +90,12 @@ if [ -x "$dir/engine" ] && [ "$(cat "$dir/engine.version" 2>/dev/null)" = "$vers
   exec "$dir/engine" "$@"
 fi
 
-tmp=$(mktemp -d "$dir/.fetch.XXXXXX" 2>/dev/null) || unavailable "cannot write to $dir"
+# The download is staged outside the plugin folder: Omarchy reloads a plugin on every file written
+# inside it, and a reload stops this script, so a download in bin/ would start over forever.
+# Only the final moves land in bin/; the reload they cause finds the version mark and runs the engine.
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/battlestation
+mkdir -p "$cache" 2>/dev/null || unavailable "cannot write to $cache"
+tmp=$(mktemp -d "$cache/fetch.XXXXXX" 2>/dev/null) || unavailable "cannot write to $cache"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 fetch_verified "$tmp"
 
