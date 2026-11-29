@@ -174,8 +174,13 @@ Panel {
 
     PanelKeyCatcher {
       id: keyCatcher
-      // Height the card needs: the hero, the gap and Home (see contentHeight below).
-      readonly property real wanted: homeHero.implicitHeight + column.spacing + homePage.implicitHeight + column.spacing + homeFooter.implicitHeight
+      // Height the card needs: the taller of the two pages with its own
+      // header and footer, so switching pages never resizes the card and
+      // Settings never scrolls inside a card sized for a short Home.
+      readonly property real homeWanted: homeHero.implicitHeight + pageGap + homePage.implicitHeight + pageGap + homeFooter.implicitHeight
+      readonly property real settingsWanted: settingsPage.implicitHeight + (versionFooter.text !== "" ? pageGap + versionFooter.implicitHeight : 0)
+      readonly property real wanted: Math.max(homeWanted, settingsWanted)
+      readonly property real pageGap: Style.space(10)
       anchors.fill: parent
       onCloseRequested: { if (root.settingsOpen) root.settingsOpen = false; else if (!root.floating) root.close() }
       onTextKey: function(text) { if (text === "\b" && root.settingsOpen) root.settingsOpen = false }
@@ -336,27 +341,35 @@ Panel {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: homeHero.visible ? homeHero.bottom : parent.top
-        anchors.topMargin: homeHero.visible ? column.spacing : 0
+        anchors.topMargin: homeHero.visible ? keyCatcher.pageGap : 0
         anchors.bottom: versionFooter.visible ? versionFooter.top : (homeFooter.visible ? homeFooter.top : parent.bottom)
-        anchors.bottomMargin: versionFooter.visible || homeFooter.visible ? Style.space(10) : 0
+        anchors.bottomMargin: versionFooter.visible || homeFooter.visible ? keyCatcher.pageGap : 0
         contentWidth: width
-        // On Settings the faded-out Home page still sits below this page in the
-        // column; without the clamp it would make the short page scrollable.
-        contentHeight: root.settingsOpen ? Math.max(height, settingsPage.implicitHeight) : column.implicitHeight
+        contentHeight: root.settingsOpen ? settingsPage.implicitHeight : homePage.implicitHeight
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         interactive: contentHeight > height
 
-        Column {
-          id: column
+        // Each page opens at its top: a Home scrolled down would otherwise
+        // leave Settings starting part-way, its back button cut off.
+        Connections {
+          target: root
+          function onSettingsOpenChanged() { scroller.contentY = 0 }
+        }
+
+        // Both pages stay stacked and laid out, the hidden one faded out
+        // and disabled: a Column stops laying out an invisible child, which
+        // would leave the card measuring a stale height for either page.
+        Item {
           width: scroller.width
-          spacing: Style.space(10)
+          height: scroller.contentHeight
 
           // ---------------------------------------------------------------- settings
           Settings {
             id: settingsPage
             host: root
-            visible: root.settingsOpen
+            opacity: root.settingsOpen ? 1 : 0
+            enabled: root.settingsOpen
             width: parent.width
           }
 
@@ -364,9 +377,6 @@ Panel {
           Home {
             id: homePage
             host: root
-            // Faded out instead of hidden: a Column stops laying out its
-            // children while invisible, which left the panel measuring a stale
-            // Home height whenever a model loaded while Settings was open.
             opacity: root.settingsOpen ? 0 : 1
             enabled: !root.settingsOpen
             width: parent.width
@@ -384,9 +394,8 @@ Panel {
     open: root.opened && !root.floating
     focusTarget: panelBodyLoader.item
     contentWidth: panel.fittedContentWidth(Style.space(400))
-    // Both pages share the panel: it is always as tall as Home (hero included),
-    // so Settings does not shrink the card. homePage stays laid out while
-    // Settings is open (see its opacity comment) or this would measure stale.
+    // Both pages share the panel: it is as tall as the taller page (see
+    // wanted), so switching pages does not resize the card.
     contentHeight: panel.fittedContentHeight(panelBodyLoader.item ? panelBodyLoader.item.wanted : 0)
 
     Loader {

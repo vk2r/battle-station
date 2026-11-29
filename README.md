@@ -16,7 +16,7 @@ BattleStation is a small Omarchy bar widget that monitors your hardware. If you 
 Requires Omarchy Quattro on x86_64. Nothing needs to be compiled or downloaded: the plugin comes with the prebuilt engine of its version, built and attested by the GitHub Release.
 
 ```sh
-omarchy plugin add https://github.com/vk2r/battle-station
+omarchy plugin add https://github.com/vk2r/battle-station.git --enable
 omarchy plugin enable io.github.vk2r.battle-station
 ```
 
