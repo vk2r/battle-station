@@ -104,7 +104,7 @@ El plugin solo lee información. Nunca arranca, detiene ni cambia un runtime sal
 
 ### Widget flotante
 
-La chincheta (📌) arriba a la derecha del panel lo saca como una tarjeta flotante que se queda en pantalla por encima de tus ventanas, para que puedas vigilar la GPU mientras un modelo trabaja. Arrástrala por su cabecera y cambia su tamaño desde la esquina; su tamaño, posición y pantalla se recuerdan. Pulsa de nuevo la chincheta para acoplarla otra vez a la barra.
+La chincheta (📌) arriba a la derecha del panel lo saca como una tarjeta flotante que se queda en pantalla por encima de tus ventanas, para que puedas vigilar la GPU mientras un modelo trabaja. Arrástrala por su cabecera y cambia su ancho desde la esquina; su altura siempre se ajusta al contenido. Su ancho, posición y pantalla se recuerdan. Pulsa de nuevo la chincheta para acoplarla otra vez a la barra.
 
 ### Ajustes
 

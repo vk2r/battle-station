@@ -104,7 +104,7 @@ The plugin only reads information. It never starts, stops or changes a runtime u
 
 ### Floating widget
 
-The pin (📌) at the top right of the panel pops it out as a floating card that stays on screen above your windows, so you can watch the GPU while a model works. Drag it by its header and resize it by its corner; its size, position and screen are remembered. Click the pin again to dock it back to the bar.
+The pin (📌) at the top right of the panel pops it out as a floating card that stays on screen above your windows, so you can watch the GPU while a model works. Drag it by its header and set its width from its corner; its height always follows the content. Its width, position and screen are remembered. Click the pin again to dock it back to the bar.
 
 ### Settings
 

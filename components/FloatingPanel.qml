@@ -8,9 +8,11 @@ import qs.Ui
 
 // The panel as a card that stays on screen: a full-output layer-shell surface
 // on the Top layer (so Hyprland never tiles it) whose input mask is the card
-// alone. The card drags by the page header, resizes by its corner and docks
-// back to the bar from the header button. Position and size are stored raw and clamped on the way out, so a
-// smaller output never rewrites where the card was left.
+// alone. The card drags by the page header, its corner sets the width and it
+// docks back to the bar from the header button. The height is never saved: it
+// follows the content, as in the docked panel. Position and width are stored
+// raw and clamped on the way out, so a smaller output never rewrites where the
+// card was left.
 PanelWindow {
   id: win
 
@@ -27,7 +29,6 @@ PanelWindow {
   property real rawX: -1
   property real rawY: -1
   property real rawW: -1
-  property real rawH: -1
   property bool geometryKnown: false
   property real fade: shown ? 1 : 0
   Behavior on fade {
@@ -81,11 +82,10 @@ PanelWindow {
       if (target && target.name !== screen.name) {
         var gx = screen.x + startX + lastX - grabX
         var gy = screen.y + startY + lastY - grabY
-        var w = cardW, h = cardH
+        var w = cardW
         host.save("floatX", Math.max(0, Math.round(gx - target.x)), -1)
         host.save("floatY", Math.max(0, Math.round(gy - target.y)), -1)
         host.save("floatW", w, -1)
-        host.save("floatH", h, -1)
         host.save("floatScreen", target.name, "")
         return
       }
@@ -93,7 +93,6 @@ PanelWindow {
     rawX = cardX
     rawY = cardY
     rawW = cardW
-    rawH = cardH
     save()
   }
 
@@ -102,12 +101,10 @@ PanelWindow {
     function onFloatXChanged() { if (!win.interacting) win.loadGeometry() }
     function onFloatYChanged() { if (!win.interacting) win.loadGeometry() }
     function onFloatWChanged() { if (!win.interacting) win.loadGeometry() }
-    function onFloatHChanged() { if (!win.interacting) win.loadGeometry() }
   }
 
   function loadGeometry() {
     rawW = host.floatW
-    rawH = host.floatH
     rawX = host.floatX
     rawY = host.floatY
     geometryKnown = true
@@ -123,18 +120,18 @@ PanelWindow {
     ? bodyLoader.item.wanted + card.contentTopInset + card.contentBottomInset
     : win.minH
   readonly property real cardW: clampSize(rawW > 0 ? rawW : Style.space(400), minW, maxW)
-  readonly property real cardH: clampSize(rawH > 0 ? rawH : Math.min(autoH, host.maxCardHeight), minH, maxH)
+  // As tall as the content, up to the output; past that the body scrolls.
+  readonly property real cardH: Math.round(Math.min(autoH, host.maxCardHeight, maxH))
   readonly property real cardX: clampSize(rawX >= 0 ? rawX : (sw - cardW) / 2, margin, Math.max(margin, sw - cardW - margin))
   readonly property real cardY: clampSize(rawY >= 0 ? rawY : margin * 2, margin, Math.max(margin, sh - cardH - margin))
 
-  // Read all four first: each save echoes back through the Connections above,
+  // Read all three first: each save echoes back through the Connections above,
   // and once the pointer is up that echo reloads whatever is not saved yet.
   function save() {
-    var x = win.cardX, y = win.cardY, w = win.cardW, h = win.cardH
+    var x = win.cardX, y = win.cardY, w = win.cardW
     host.save("floatX", x, -1)
     host.save("floatY", y, -1)
     host.save("floatW", w, -1)
-    host.save("floatH", h, -1)
   }
 
   onShownChanged: if (shown && !geometryKnown) loadGeometry()
@@ -195,26 +192,22 @@ PanelWindow {
       height: width
       anchors.right: parent.right
       anchors.bottom: parent.bottom
-      cursorShape: Qt.SizeFDiagCursor
+      cursorShape: Qt.SizeHorCursor
       property real grabX: 0
-      property real grabY: 0
       property real startW: 0
-      property real startH: 0
       onPressed: function(mouse) {
         var p = mapToItem(win.contentItem, mouse.x, mouse.y)
-        grabX = p.x; grabY = p.y; startW = win.cardW; startH = win.cardH
+        grabX = p.x; startW = win.cardW
       }
       onPositionChanged: function(mouse) {
         if (!pressed) return
         var p = mapToItem(win.contentItem, mouse.x, mouse.y)
         win.rawW = Math.min(startW + p.x - grabX, win.sw - win.margin - win.cardX)
-        win.rawH = Math.min(startH + p.y - grabY, win.sh - win.margin - win.cardY)
       }
       onReleased: {
         win.rawX = win.cardX
         win.rawY = win.cardY
         win.rawW = win.cardW
-        win.rawH = win.cardH
         win.save()
       }
 

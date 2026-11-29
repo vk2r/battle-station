@@ -120,7 +120,6 @@ Panel {
   readonly property real floatX: EngineHub.floatX
   readonly property real floatY: EngineHub.floatY
   readonly property real floatW: EngineHub.floatW
-  readonly property real floatH: EngineHub.floatH
   readonly property string homeScreenName: panel.screen ? panel.screen.name : ""
   // One output draws the card: the saved one while it exists, else the first.
   readonly property bool ownsFloat: {

@@ -1,6 +1,6 @@
 //! GPU metrics through all-smi (NVIDIA via NVML, AMD via liball_smi_amd.so, Intel via i915/xe).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -38,6 +38,31 @@ struct Managed {
     slots: Vec<String>,
     /// Since when a card has been awake with the reader closed.
     awake_since: Option<Instant>,
+    /// Processes that had a card open while it slept or before the engine
+    /// started (a compositor): having it open does not mean they use it.
+    bystanders: HashSet<String>,
+    /// When `bystanders` was last read.
+    learned: Option<Instant>,
+}
+
+impl Managed {
+    fn asleep(&self) -> bool {
+        self.slots.iter().all(|slot| asleep(slot))
+    }
+
+    /// Reads the bystanders from the sleeping cards, once per grace period.
+    fn learn(&mut self) {
+        if self.learned.is_none_or(|at| at.elapsed() >= STRANGER_GRACE) {
+            self.bystanders = holders();
+            self.learned = Some(Instant::now());
+        }
+    }
+
+    /// A process other than the bystanders has a card open.
+    fn newcomer(&mut self, holders: &HashSet<String>) -> bool {
+        self.bystanders.retain(|pid| holders.contains(pid));
+        holders.iter().any(|pid| !self.bystanders.contains(pid))
+    }
 }
 
 /// One GPU: where to read it and the id the panel selects it by.
@@ -145,7 +170,7 @@ impl Gpu {
                     drm_slot: None,
                 });
             }
-            (readers, Some(Managed { reader: 0, slots, awake_since: None }))
+            (readers, Some(Managed { reader: 0, slots, awake_since: None, bystanders: holders(), learned: None }))
         };
         for (reader, gpu_reader) in readers.iter().enumerate() {
             let Some(gpu_reader) = gpu_reader else { continue };
@@ -165,6 +190,10 @@ impl Gpu {
             .and_then(|id| devices.iter().position(|device| device.id == id))
             .or_else(|| (!devices.is_empty()).then_some(0));
         let mut gpu = Gpu { readers, devices, selected, managed };
+        // Found awake: a model may already be loaded. The refresh closes it again if not.
+        if gpu.managed.as_ref().is_some_and(|managed| !managed.bystanders.is_empty() && !managed.asleep()) {
+            gpu.open_managed();
+        }
         gpu.refresh();
         gpu
     }
@@ -179,18 +208,20 @@ impl Gpu {
                 let me = std::process::id();
                 let (processes, _) = reader.get_gpu_processes();
                 let used = processes.iter().any(|process| process.pid != me && process.used_memory > 0);
-                if !used && !held_by_others() {
+                if !used && !managed.newcomer(&holders()) {
                     self.readers[slot] = None;
                     managed.awake_since = None;
                 }
             }
             None => {
-                if managed.slots.iter().all(|slot| asleep(slot)) {
+                if managed.asleep() {
                     managed.awake_since = None;
+                    managed.learn();
                     return;
                 }
+                managed.learned = None;
                 let since = *managed.awake_since.get_or_insert_with(Instant::now);
-                if held_by_others() || since.elapsed() >= STRANGER_GRACE {
+                if managed.newcomer(&holders()) || since.elapsed() >= STRANGER_GRACE {
                     managed.awake_since = None;
                     self.open_managed();
                 }
@@ -358,19 +389,22 @@ fn asleep(slot: &str) -> bool {
     matches!(read(&format!("/sys/bus/pci/devices/{slot}/power/runtime_status")).trim(), "suspended" | "suspending")
 }
 
-/// Another process of this user has an NVIDIA card open (/dev/nvidia0, …).
-fn held_by_others() -> bool {
+/// The other processes of this user that have an NVIDIA card open (/dev/nvidia0, …).
+fn holders() -> HashSet<String> {
     let me = std::process::id().to_string();
-    pids().filter(|pid| *pid != me).any(|pid| {
-        fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten().any(|fd| {
-            fs::read_link(fd.path()).is_ok_and(|target| {
-                target
-                    .to_str()
-                    .and_then(|target| target.strip_prefix("/dev/nvidia"))
-                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+    pids()
+        .filter(|pid| *pid != me)
+        .filter(|pid| {
+            fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten().any(|fd| {
+                fs::read_link(fd.path()).is_ok_and(|target| {
+                    target
+                        .to_str()
+                        .and_then(|target| target.strip_prefix("/dev/nvidia"))
+                        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+                })
             })
         })
-    })
+        .collect()
 }
 
 /// `$XDG_CACHE_HOME/battlestation/nvidia.json` (default `~/.cache`): the managed
@@ -502,4 +536,38 @@ fn spilled(pid: &str, slot: &str) -> u64 {
         clients.insert(client.to_string(), requested - resident);
     }
     clients.values().sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pids(pids: &[&str]) -> HashSet<String> {
+        pids.iter().map(|pid| pid.to_string()).collect()
+    }
+
+    fn managed(bystanders: &[&str]) -> Managed {
+        Managed { reader: 0, slots: Vec::new(), awake_since: None, bystanders: pids(bystanders), learned: None }
+    }
+
+    #[test]
+    fn a_bystander_holding_the_card_is_not_a_newcomer() {
+        let mut managed = managed(&["1487"]);
+        assert!(!managed.newcomer(&pids(&["1487"])));
+        assert!(!managed.newcomer(&pids(&[])));
+    }
+
+    #[test]
+    fn a_process_that_opens_the_card_later_is_a_newcomer() {
+        let mut managed = managed(&["1487"]);
+        assert!(managed.newcomer(&pids(&["1487", "9000"])));
+        assert!(managed.newcomer(&pids(&["1487", "9000"])));
+    }
+
+    #[test]
+    fn a_bystander_that_let_go_is_forgotten() {
+        let mut managed = managed(&["1487", "2000"]);
+        assert!(!managed.newcomer(&pids(&["1487"])));
+        assert!(managed.newcomer(&pids(&["1487", "2000"])));
+    }
 }

@@ -112,7 +112,6 @@ Scope {
   readonly property real floatX: hub.number("floatX", -1)
   readonly property real floatY: hub.number("floatY", -1)
   readonly property real floatW: hub.number("floatW", -1)
-  readonly property real floatH: hub.number("floatH", -1)
   // Hidden by the bar icon; not saved, so a new session shows the card again.
   property bool floatHidden: false
 
