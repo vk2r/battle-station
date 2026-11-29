@@ -50,7 +50,7 @@ paths = ["/health", "/version", "/metrics", "/load", "/v1/models"]
 max_latency_ms = 500
 needs_engine = ["/tokenize", "/detokenize", "/tokenizer_info", "/is_sleeping"]
 # Last answer kept for while the runtime is down.
-remember = ["/version"]
+remember = ["/version", "/v1/models"]
 
 [quiet.synthesize]
 "/health" = { status = "stopped" }

@@ -39,7 +39,7 @@ unload_bodies = ["/api/generate", "/api/chat"]
 paths = ["/", "/api/version", "/api/ps", "/api/tags", "/api/show", "/v1/models"]
 max_latency_ms = 500
 # Last answer kept for while the runtime is down.
-remember = ["/api/version", "/api/tags"]
+remember = ["/api/version", "/api/tags", "/v1/models"]
 
 [quiet.synthesize]
 "/api/ps" = { models = [] }

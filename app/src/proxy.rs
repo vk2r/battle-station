@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -440,6 +440,8 @@ struct State {
     child: Option<Child>,
     /// Last answer to each `[quiet] remember` path, by path and query.
     remembered: HashMap<String, Vec<u8>>,
+    /// The `remember` paths were fetched since the runtime last came up.
+    primed: bool,
 }
 
 struct Runtime {
@@ -447,6 +449,19 @@ struct Runtime {
     state: Mutex<State>,
     /// One start at a time: calls that arrive while it starts wait for the same start.
     starting: Mutex<()>,
+    /// Where `remembered` is kept between runs.
+    cache: Option<PathBuf>,
+}
+
+/// `remembered-<id>.json` next to `units.json`: path and query to body text.
+fn cache_path(id: &str) -> PathBuf {
+    hybrid::state_file().with_file_name(format!("remembered-{id}.json"))
+}
+
+fn load_cache(path: &Path) -> HashMap<String, Vec<u8>> {
+    let Ok(text) = std::fs::read_to_string(path) else { return HashMap::new() };
+    let Ok(Value::Object(entries)) = serde_json::from_str::<Value>(&text) else { return HashMap::new() };
+    entries.into_iter().filter_map(|(target, body)| Some((target, body.as_str()?.as_bytes().to_vec()))).collect()
 }
 
 fn log(id: &str, message: &str) {
@@ -617,18 +632,34 @@ impl Runtime {
     /// Run `[idle] action` once the runtime has gone `[idle] after` without calls.
     fn check_idle(&self) {
         let Some(after) = self.config.idle_after else { return };
+        let action = self.config.idle_action.as_str();
+        // Idled, yet the runtime is up again without a call through here (someone started it
+        // directly): count the idle time from now and stop it like any other idle runtime.
+        if action == "stop" && self.state().idled && self.state().inflight == 0 && self.has_work(action) {
+            log(&self.config.id, "running without a call through BatteryProxy: idle timer restarted");
+            let mut state = self.state();
+            state.idled = false;
+            state.last_use = Instant::now();
+        }
         {
             let state = self.state();
             if state.idled || state.inflight > 0 || state.last_use.elapsed() < after {
                 return;
             }
         }
-        let action = self.config.idle_action.as_str();
         if self.has_work(action) {
             log(&self.config.id, &format!("idle for {} s: {action}", after.as_secs()));
             self.release(action);
         }
         self.state().idled = true;
+    }
+
+    /// A taken unit someone enabled again (an updater, say) is disabled again.
+    fn keep_taken(&self) {
+        let lifecycle = &self.config.lifecycle;
+        if lifecycle.taken && units::keep_disabled(&lifecycle.unit) {
+            log(&self.config.id, &format!("{} was enabled again: disabled", lifecycle.unit));
+        }
     }
 
     /// Whether `action` would free anything: in `child` mode only what BatteryProxy started.
@@ -708,8 +739,52 @@ impl Runtime {
     fn remember(&self, stream: &mut TcpStream, target: &str) -> bool {
         let Some(body) = http::get(self.config.upstream, target) else { return false };
         respond_bytes(stream, &body);
-        self.state().remembered.insert(target.to_string(), body);
+        self.keep(target, body);
         true
+    }
+
+    /// Keep an answer in memory and on disk (only when it changed).
+    fn keep(&self, target: &str, body: Vec<u8>) {
+        let snapshot = {
+            let mut state = self.state();
+            if state.remembered.get(target) == Some(&body) {
+                return;
+            }
+            state.remembered.insert(target.to_string(), body);
+            state
+                .remembered
+                .iter()
+                .filter_map(|(target, body)| Some((target.clone(), Value::from(std::str::from_utf8(body).ok()?))))
+                .collect::<serde_json::Map<_, _>>()
+        };
+        let Some(path) = &self.cache else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let temp = path.with_extension("json.tmp");
+        if std::fs::write(&temp, Value::Object(snapshot).to_string()).is_ok() {
+            let _ = std::fs::rename(&temp, path);
+        }
+    }
+
+    /// Once the runtime is ready (woken, or running already), fetch every `remember` path
+    /// in the background so the lists exist before a client asks for them while it sleeps.
+    fn prime(self: &Arc<Self>) {
+        if !self.ready() {
+            self.state().primed = false;
+            return;
+        }
+        if std::mem::replace(&mut self.state().primed, true) {
+            return;
+        }
+        let runtime = Arc::clone(self);
+        std::thread::spawn(move || {
+            for path in runtime.config.remember.iter().filter(|path| !path.contains('{')) {
+                if let Some(body) = http::get(runtime.config.upstream, path) {
+                    runtime.keep(path, body);
+                }
+            }
+        });
     }
 
     fn handle(&self, mut stream: TcpStream) {
@@ -728,13 +803,12 @@ impl Runtime {
             Route::Block => return error(&mut stream, 403, "blocked by BatteryProxy"),
             Route::Unload if !self.up() => return respond(&mut stream, 200, &json!({"status": "nothing loaded"})),
             Route::Quiet if !self.up() => {
-                if let Some(answer) = config.synthesize.get(&request.path) {
-                    return respond(&mut stream, 200, answer);
-                }
+                // What the runtime last said wins; the synthesized answer is for before the first.
                 let remembered = self.state().remembered.get(&request.target).cloned();
-                return match remembered {
-                    Some(body) => respond_bytes(&mut stream, &body),
-                    None => error(&mut stream, 503, "runtime asleep (BatteryProxy)"),
+                return match (remembered, config.synthesize.get(&request.path)) {
+                    (Some(body), _) => respond_bytes(&mut stream, &body),
+                    (None, Some(answer)) => respond(&mut stream, 200, answer),
+                    (None, None) => error(&mut stream, 503, "runtime asleep (BatteryProxy)"),
                 };
             }
             Route::Quiet
@@ -918,9 +992,17 @@ pub fn main() {
         };
         log(id, &format!("listening on {}:{} -> {}", config.host, config.port, config.upstream));
         adopt(id, &mut config, &mut saved, &units_path);
-        let state =
-            State { inflight: 0, last_use: Instant::now(), idled: false, child: None, remembered: HashMap::new() };
-        let runtime = Arc::new(Runtime { config, state: Mutex::new(state), starting: Mutex::new(()) });
+        let cache = cache_path(id);
+        let state = State {
+            inflight: 0,
+            last_use: Instant::now(),
+            idled: false,
+            child: None,
+            remembered: load_cache(&cache),
+            primed: false,
+        };
+        let runtime =
+            Arc::new(Runtime { config, state: Mutex::new(state), starting: Mutex::new(()), cache: Some(cache) });
         let accepting = Arc::clone(&runtime);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -937,6 +1019,12 @@ pub fn main() {
         if ticks.is_multiple_of(8) {
             for runtime in &runtimes {
                 runtime.check_idle();
+                runtime.prime();
+            }
+        }
+        if ticks.is_multiple_of(20) {
+            for runtime in &runtimes {
+                runtime.keep_taken();
             }
         }
     }
@@ -958,8 +1046,6 @@ pub fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-
     fn shipped(id: &str) -> Config {
         let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtimes");
         let table = hybrid::config(&defaults, Path::new("/nonexistent"), id).unwrap();
@@ -977,7 +1063,7 @@ mod tests {
         assert!(vllm.args[1].ends_with("/vllm/config.yaml") && !vllm.args[1].starts_with('~'));
         assert_eq!(shipped("lmstudio").lifecycle.start.len(), 2);
         assert_eq!(shipped("ollama").synthesize["/api/ps"], json!({"models": []}));
-        assert_eq!(shipped("vllm").remember, ["/version"]);
+        assert_eq!(shipped("vllm").remember, ["/version", "/v1/models"]);
     }
 
     #[test]
@@ -1023,5 +1109,132 @@ mod tests {
         assert_eq!(read_request(&mut &raw[..]).unwrap().body, b"{}");
         let raw = b"GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
         assert!(read_request(&mut &raw[..]).unwrap().websocket);
+    }
+
+    #[test]
+    fn stops_a_runtime_started_outside_after_idling() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = shipped("llamacpp");
+        config.upstream = listener.local_addr().unwrap().port();
+        config.idle_after = Some(Duration::from_millis(50));
+        config.idle_action = "stop".into();
+        config.lifecycle.mode = "daemon".into();
+        let marker = std::env::temp_dir().join(format!("bp-idle-{}", std::process::id()));
+        config.lifecycle.stop = vec![vec!["touch".into(), marker.display().to_string()]];
+        let state = State {
+            inflight: 0,
+            last_use: Instant::now(),
+            idled: true,
+            child: None,
+            remembered: HashMap::new(),
+            primed: false,
+        };
+        let runtime = Runtime { config, state: Mutex::new(state), starting: Mutex::new(()), cache: None };
+        // Idled while down, then started outside: the timer restarts and it is not stopped yet.
+        runtime.check_idle();
+        assert!(!runtime.state().idled && !marker.exists());
+        std::thread::sleep(Duration::from_millis(80));
+        runtime.check_idle();
+        assert!(marker.exists() && runtime.state().idled);
+        let _ = std::fs::remove_file(&marker);
+    }
+    /// A runtime that answers every GET with `body`, on a free port.
+    fn fake_upstream(body: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0u8; 2048];
+                let _ = stream.read(&mut buffer);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        port
+    }
+
+    fn sleeping(id: &str, cache: Option<PathBuf>) -> Arc<Runtime> {
+        let mut config = shipped(id);
+        config.upstream = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let state = State {
+            inflight: 0,
+            last_use: Instant::now(),
+            idled: false,
+            child: None,
+            remembered: HashMap::new(),
+            primed: false,
+        };
+        Arc::new(Runtime { config, state: Mutex::new(state), starting: Mutex::new(()), cache })
+    }
+
+    /// GET `path` through `runtime.handle`; returns status line and body.
+    fn ask(runtime: &Arc<Runtime>, path: &str) -> (String, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        write!(client, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let (server, _) = listener.accept().unwrap();
+        runtime.handle(server);
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        (head.lines().next().unwrap().to_string(), body.to_string())
+    }
+
+    #[test]
+    fn every_models_list_is_remembered() {
+        let listed_for = |id: &str, path: &str| listed(&shipped(id).remember, path);
+        assert!(listed_for("llamacpp", "/models") && listed_for("llamacpp", "/v1/models"));
+        assert!(listed_for("ollama", "/api/tags") && listed_for("ollama", "/v1/models"));
+        for path in ["/v1/models", "/api/v0/models", "/api/v1/models"] {
+            assert!(listed_for("lmstudio", path), "{path}");
+        }
+        assert!(listed_for("vllm", "/v1/models"));
+    }
+
+    #[test]
+    fn serves_a_remembered_list_while_asleep_before_the_synthesized_one() {
+        let runtime = sleeping("lmstudio", None);
+        // Never seen: the synthesized empty list.
+        assert_eq!(ask(&runtime, "/v1/models").1, r#"{"data":[],"object":"list"}"#);
+        runtime.keep("/v1/models", br#"{"data":[{"id":"qwen"}]}"#.to_vec());
+        assert_eq!(ask(&runtime, "/v1/models").1, r#"{"data":[{"id":"qwen"}]}"#);
+        // No synthesized answer and nothing remembered: still asleep.
+        let llama = sleeping("llamacpp", None);
+        assert!(ask(&llama, "/v1/models").0.contains("503"));
+        llama.keep("/v1/models", b"{\"data\":[]}".to_vec());
+        assert!(ask(&llama, "/v1/models").0.contains("200"));
+    }
+
+    #[test]
+    fn remembered_answers_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("bp-cache-{}", std::process::id()));
+        let path = dir.join("remembered-llamacpp.json");
+        let first = sleeping("llamacpp", Some(path.clone()));
+        first.keep("/v1/models", br#"{"data":[{"id":"qwen"}]}"#.to_vec());
+        let second = sleeping("llamacpp", Some(path.clone()));
+        second.state().remembered = load_cache(&path);
+        assert_eq!(ask(&second, "/v1/models").1, r#"{"data":[{"id":"qwen"}]}"#);
+        assert!(load_cache(&dir.join("missing.json")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fills_the_lists_once_the_runtime_is_ready() {
+        let mut runtime = sleeping("llamacpp", None);
+        let port = fake_upstream(r#"{"data":[{"id":"qwen"}]}"#);
+        let inner = Arc::get_mut(&mut runtime).unwrap();
+        inner.config.upstream = port;
+        inner.config.probe = String::new();
+        runtime.prime();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runtime.state().remembered.len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let state = runtime.state();
+        assert_eq!(state.remembered["/v1/models"], br#"{"data":[{"id":"qwen"}]}"#);
+        assert!(state.remembered.contains_key("/models") && state.primed);
     }
 }

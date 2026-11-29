@@ -127,9 +127,17 @@ pub fn take(id: &'static str, port: u16, units: &mut Units, path: &Path) -> Opti
 /// A unit already taken (BatteryProxy restarted): make sure it is still disabled; it is left as it
 /// is otherwise, the idle time stops it.
 pub fn keep(taken: &Taken) {
-    if systemctl(&["is-enabled", &taken.unit]) == "enabled" {
-        ok(&["disable", &taken.unit]);
+    keep_disabled(&taken.unit);
+}
+
+/// Disable `unit` again if someone enabled it meanwhile (an updater, say). Never `mask`.
+/// Returns whether it had to.
+pub fn keep_disabled(unit: &str) -> bool {
+    let enabled = systemctl(&["is-enabled", unit]) == "enabled";
+    if enabled {
+        ok(&["disable", unit]);
     }
+    enabled
 }
 
 /// Put one unit back as it was before.

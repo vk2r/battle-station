@@ -48,6 +48,9 @@ paths = [
 ]
 max_latency_ms = 500
 
+# Last answer kept for while the runtime is down.
+remember = ["/v1/models", "/api/v0/models", "/api/v1/models"]
+
 [quiet.synthesize]
 "/api/v1/models" = { models = [] }
 "/v1/models" = { object = "list", data = [] }
