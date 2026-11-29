@@ -154,6 +154,11 @@ impl Engine {
     }
 
     fn snapshot(&mut self) -> Value {
+        // Another widget's engine (BatteryProxy off there) stops the shared proxy when it starts:
+        // with it gone every proxy port is dead and the cards lose their data. Start it again.
+        if self.proxy_ports.is_some() {
+            proxy::ensure_running();
+        }
         self.gpu.refresh();
         let now = Instant::now();
         let elapsed = self.last_time.map(|last| now.duration_since(last).as_secs_f64());

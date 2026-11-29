@@ -7,6 +7,7 @@ import qs.Commons
 import qs.Ui
 import "I18n.js" as I18n
 import "panel"
+import "components"
 
 // Detail popup: GPU memory split into "held by LLM runtimes" and "everything
 // else", GPU load/temperature/power, system CPU/RAM, then one block per runtime
@@ -107,27 +108,77 @@ Panel {
   readonly property color okColor: "#9cba64"
   readonly property color warnColor: root.hostWidget ? root.hostWidget.levelPalette.yellow : Color.accent
 
-  function open() { root.controller.show() }
-  function close() { root.controller.hide(); root.settingsOpen = false }
-  function toggle() { if (root.opened) root.close(); else root.open() }
 
-  KeyboardPanel {
-    id: panel
-    anchorItem: root.anchorItem
-    owner: root.barIdentity
-    bar: root.bar
-    open: root.opened
-    focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(400))
-    // Both pages share the panel: it is always as tall as Home (hero included),
-    // so Settings does not shrink the card. homePage stays laid out while
-    // Settings is open (see its opacity comment) or this would measure stale.
-    contentHeight: panel.fittedContentHeight(homeHero.implicitHeight + column.spacing + homePage.implicitHeight)
+  readonly property bool motionOn: root.hostWidget && root.hostWidget.bar
+    ? root.hostWidget.bar.foregroundAnimationEnabled !== false : true
+  readonly property real maxCardHeight: Style.space(900)
+
+  // Floating mode: the panel as a card that stays on screen (FloatingPanel).
+  // The state is shared by every bar's panel and saved in EngineHub.
+  function save(key, value, fallback) { EngineHub.save(key, value, fallback) }
+  readonly property bool floating: EngineHub.floating
+  readonly property real floatX: EngineHub.floatX
+  readonly property real floatY: EngineHub.floatY
+  readonly property real floatW: EngineHub.floatW
+  readonly property real floatH: EngineHub.floatH
+  readonly property string homeScreenName: panel.screen ? panel.screen.name : ""
+  // One output draws the card: the saved one while it exists, else the first.
+  readonly property bool ownsFloat: {
+    var names = []
+    for (var i = 0; i < Quickshell.screens.length; ++i) names.push(Quickshell.screens[i].name)
+    var want = EngineHub.floatScreen
+    if (want !== "" && names.indexOf(want) >= 0) return root.homeScreenName === want
+    return names.length > 0 && root.homeScreenName === names[0]
+  }
+  readonly property bool floatActive: root.floating && !EngineHub.floatHidden && root.ownsFloat
+  readonly property bool surfaceOpen: root.floating ? root.floatActive : root.opened
+
+  function open() {
+    if (root.floating) EngineHub.floatHidden = false
+    else root.controller.show()
+  }
+  function close() {
+    if (root.floating) {
+      EngineHub.floatHidden = true
+      return
+    }
+    root.controller.hide()
+    root.settingsOpen = false
+  }
+  function toggle() {
+    if (root.surfaceOpen || (root.floating && !EngineHub.floatHidden)) root.close()
+    else root.open()
+  }
+
+  function popOut() {
+    var card = panel.cardOrigin
+    if (EngineHub.floatX < 0 || EngineHub.floatY < 0) {
+      EngineHub.save("floatX", card.x, -1)
+      EngineHub.save("floatY", card.y, -1)
+    }
+    EngineHub.save("floatScreen", root.homeScreenName, "")
+    root.controller.hide()
+    EngineHub.floatHidden = false
+    EngineHub.save("floating", true, false)
+  }
+  function dock() {
+    EngineHub.save("floating", false, false)
+    EngineHub.floatHidden = false
+  }
+  function floatDragStart(x, y) { floatCard.dragStart(x, y) }
+  function floatDragMove(x, y) { floatCard.dragMove(x, y) }
+  function floatDragEnd() { floatCard.dragEnd() }
+
+  // The page, shared by the docked popup and the floating card.
+  Component {
+    id: panelBody
 
     PanelKeyCatcher {
       id: keyCatcher
+      // Height the card needs: the hero, the gap and Home (see contentHeight below).
+      readonly property real wanted: homeHero.implicitHeight + column.spacing + homePage.implicitHeight + column.spacing + homeFooter.implicitHeight
       anchors.fill: parent
-      onCloseRequested: { if (root.settingsOpen) root.settingsOpen = false; else root.close() }
+      onCloseRequested: { if (root.settingsOpen) root.settingsOpen = false; else if (!root.floating) root.close() }
       onTextKey: function(text) { if (text === "\b" && root.settingsOpen) root.settingsOpen = false }
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
@@ -157,13 +208,138 @@ Panel {
         font.pixelSize: Style.font.caption
       }
 
+      // Header, fixed on top; the body below scrolls when the card is short.
+      PanelHero {
+        id: homeHero
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        visible: !root.settingsOpen
+        foreground: root.fg
+        fontFamily: root.font
+        title: "BattleStation"
+        // The empty parts of the header drag the floating card.
+        FloatDrag {
+          parent: homeHero
+          anchors.fill: parent
+          z: -1
+          host: root
+        }
+        trailingControl: Component {
+          // Pop-out beside the gear, both with kit-default sizing; the
+          // hero centers the pair against the title and pill.
+          Row {
+            Button {
+              id: popOutButton
+              // Same box as the gear: the two glyphs differ in width, so each would size its own.
+              implicitWidth: gearButton.implicitWidth
+              implicitHeight: gearButton.implicitHeight
+              iconText: root.floating ? "\udb81\udc04" : "\udb81\udc03"
+              bordered: false
+              foreground: root.fg
+              fontFamily: root.font
+              tooltipText: root.floating ? root.t("dockTip") : root.t("popOut")
+              onClicked: root.floating ? root.dock() : root.popOut()
+            }
+            Button {
+              id: gearButton
+              iconText: "\udb81\udc93"
+              bordered: false
+              foreground: root.fg
+              fontFamily: root.font
+              tooltipText: root.t("settings")
+              onClicked: root.settingsOpen = true
+            }
+          }
+        }
+        iconComponent: Component {
+          // llama-suite's header reticle (assets/icons/reticle.svg), drawn
+          // as shapes on its 24-unit grid so it takes the theme accent.
+          Item {
+            implicitWidth: Style.font.display
+            implicitHeight: Style.font.display
+
+            Shape {
+              width: 24
+              height: 24
+              scale: parent.width / 24
+              transformOrigin: Item.TopLeft
+              preferredRendererType: Shape.CurveRenderer
+
+              ShapePath {
+                strokeColor: Color.accent
+                strokeWidth: 2
+                fillColor: "transparent"
+                capStyle: ShapePath.SquareCap
+                joinStyle: ShapePath.MiterJoin
+                PathSvg { path: "M2 7 V2 H7 M17 2 H22 V7 M22 17 V22 H17 M7 22 H2 V17" }
+              }
+              ShapePath {
+                strokeColor: Color.accent
+                strokeWidth: 1.75
+                fillColor: "transparent"
+                capStyle: ShapePath.SquareCap
+                PathSvg { path: "M16.17 7.68 A6 6 0 0 1 16.17 16.32 M13.65 17.77 A6 6 0 0 1 6.18 13.45 M6.18 10.55 A6 6 0 0 1 13.65 6.23" }
+              }
+              ShapePath {
+                strokeColor: "transparent"
+                fillColor: Color.accent
+                PathSvg { path: "M11 11 H13 V13 H11 Z" }
+              }
+            }
+          }
+        }
+      }
+
+      // Home footer: separator and Detach / Trace, pinned to the panel's bottom
+      // edge (as in Mission) however tall the floating card is.
+      Column {
+        id: homeFooter
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        visible: !root.settingsOpen
+        spacing: Style.space(10)
+
+        PanelSeparator { width: parent.width; foreground: root.fg }
+
+        Item {
+          width: parent.width
+          height: detachButton.height
+
+          Button {
+            id: detachButton
+            visible: root.hasRuntimes
+            text: root.t("detach")
+            iconText: "󰇪"
+            bordered: true
+            foreground: root.fg
+            fontFamily: root.font
+            enabled: root.stats.active === true
+            tooltipText: root.t("freeGpuTip")
+            onClicked: Quickshell.execDetached(["bash", root.hostWidget.scriptDir + "/free-gpu.sh"])
+          }
+          Button {
+            id: traceButton
+            anchors.right: parent.right
+            text: root.t("trace")
+            iconText: "󰐰"
+            bordered: true
+            foreground: root.fg
+            fontFamily: root.font
+            onClicked: { root.close(); if (root.bar) root.bar.run("omarchy-launch-or-focus-tui btop") }
+          }
+        }
+      }
+
       Flickable {
         id: scroller
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.top: parent.top
-        anchors.bottom: versionFooter.visible ? versionFooter.top : parent.bottom
-        anchors.bottomMargin: versionFooter.visible ? Style.space(10) : 0
+        anchors.top: homeHero.visible ? homeHero.bottom : parent.top
+        anchors.topMargin: homeHero.visible ? column.spacing : 0
+        anchors.bottom: versionFooter.visible ? versionFooter.top : (homeFooter.visible ? homeFooter.top : parent.bottom)
+        anchors.bottomMargin: versionFooter.visible || homeFooter.visible ? Style.space(10) : 0
         contentWidth: width
         // On Settings the faded-out Home page still sits below this page in the
         // column; without the clamp it would make the short page scrollable.
@@ -176,68 +352,6 @@ Panel {
           id: column
           width: scroller.width
           spacing: Style.space(10)
-
-          PanelHero {
-            id: homeHero
-            visible: !root.settingsOpen
-            foreground: root.fg
-            fontFamily: root.font
-            title: "BattleStation"
-            trailingControl: Component {
-              // Kit-default sizing, identical to the settings header's back
-              // button; the hero centers it against the title and pill.
-              Item {
-                implicitWidth: gearButton.width
-                implicitHeight: gearButton.height
-                Button {
-                  id: gearButton
-                  iconText: "\udb81\udc93"
-                  bordered: false
-                  foreground: root.fg
-                  fontFamily: root.font
-                  tooltipText: root.t("settings")
-                  onClicked: root.settingsOpen = true
-                }
-              }
-            }
-            iconComponent: Component {
-              // llama-suite's header reticle (assets/icons/reticle.svg), drawn
-              // as shapes on its 24-unit grid so it takes the theme accent.
-              Item {
-                implicitWidth: Style.font.display
-                implicitHeight: Style.font.display
-
-                Shape {
-                  width: 24
-                  height: 24
-                  scale: parent.width / 24
-                  transformOrigin: Item.TopLeft
-                  preferredRendererType: Shape.CurveRenderer
-
-                  ShapePath {
-                    strokeColor: Color.accent
-                    strokeWidth: 2
-                    fillColor: "transparent"
-                    capStyle: ShapePath.SquareCap
-                    joinStyle: ShapePath.MiterJoin
-                    PathSvg { path: "M2 7 V2 H7 M17 2 H22 V7 M22 17 V22 H17 M7 22 H2 V17" }
-                  }
-                  ShapePath {
-                    strokeColor: Color.accent
-                    strokeWidth: 1.75
-                    fillColor: "transparent"
-                    capStyle: ShapePath.SquareCap
-                    PathSvg { path: "M16.17 7.68 A6 6 0 0 1 16.17 16.32 M13.65 17.77 A6 6 0 0 1 6.18 13.45 M6.18 10.55 A6 6 0 0 1 13.65 6.23" }
-                  }
-                  ShapePath {
-                    strokeColor: "transparent"
-                    fillColor: Color.accent
-                    PathSvg { path: "M11 11 H13 V13 H11 Z" }
-                  }
-                }
-              }
-            }
-          }
 
           // ---------------------------------------------------------------- settings
           Settings {
@@ -261,5 +375,34 @@ Panel {
         }
       }
     }
+  }
+
+  KeyboardPanel {
+    id: panel
+    anchorItem: root.anchorItem
+    owner: root.barIdentity
+    bar: root.bar
+    open: root.opened && !root.floating
+    focusTarget: panelBodyLoader.item
+    contentWidth: panel.fittedContentWidth(Style.space(400))
+    // Both pages share the panel: it is always as tall as Home (hero included),
+    // so Settings does not shrink the card. homePage stays laid out while
+    // Settings is open (see its opacity comment) or this would measure stale.
+    contentHeight: panel.fittedContentHeight(panelBodyLoader.item ? panelBodyLoader.item.wanted : 0)
+
+    Loader {
+      id: panelBodyLoader
+      anchors.fill: parent
+      active: !root.floating
+      sourceComponent: panelBody
+    }
+  }
+
+  FloatingPanel {
+    id: floatCard
+    host: root
+    screen: panel.screen
+    shown: root.floatActive
+    body: panelBody
   }
 }

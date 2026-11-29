@@ -1,0 +1,106 @@
+#!/bin/sh
+# Starts the engine that belongs to this plugin's version (manifest.json) and nothing else.
+# Run by EngineHub.qml as `sh bin/run-engine [engine args]`.
+#   1. bin/engine, if bin/engine.version names the manifest version (a Release downloaded before,
+#      or a build made here by `mise run build`);
+#   2. otherwise it downloads engine, liball_smi_amd.so, SHA256SUMS and provenance.sigstore.json from
+#      https://github.com/vk2r/battle-station/releases/download/v<version>/, checks both checksums AND
+#      the build attestation (made by release.yml for that tag, checked with cosign), and only then
+#      installs and runs it.
+# The engine stays at bin/engine with liball_smi_amd.so beside it: it finds app/runtimes from its own
+# path and BatteryProxy recognises it by that name.
+# Without network, without cosign, or if a check fails, it runs no engine: it prints one JSON line
+# {"error":"engine_unavailable","version":"X.Y.Z","reason":"..."}, the reason on stderr, and exits 3.
+# BATTLESTATION_SKIP_ATTESTATION=1 is the only way past a missing attestation check: the checksums
+# come from the same Release as the files, so they cannot detect a replaced Release. It warns every run.
+# `sh bin/run-engine --verify-only DIR` downloads and verifies the Release into the empty directory DIR
+# with the same checks (and no opt-out), installs nothing and runs nothing; scripts/publish.sh uses it.
+# BATTLESTATION_REPO and BATTLESTATION_RELEASE_BASE (which admits file://) only count with
+# BATTLESTATION_TEST=1.
+set -u
+
+dir=$(cd "$(dirname "$0")" && pwd)
+root=$(dirname "$dir")
+repo=vk2r/battle-station
+base=https://github.com/$repo/releases/download
+proto=https
+if [ "${BATTLESTATION_TEST:-0}" = 1 ]; then
+  repo=${BATTLESTATION_REPO:-$repo}
+  if [ -n "${BATTLESTATION_RELEASE_BASE:-}" ]; then base=$BATTLESTATION_RELEASE_BASE; proto=https,file; else base=https://github.com/$repo/releases/download; fi
+fi
+version=$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' "$root/manifest.json" 2>/dev/null | head -n 1)
+files="engine liball_smi_amd.so"
+
+unavailable() {
+  echo "battlestation: engine $version unavailable: $1" >&2
+  printf '{"error":"engine_unavailable","version":"%s","reason":"%s"}\n' "$version" "$1"
+  exit 3
+}
+
+case $version in
+  [0-9]*.[0-9]*.[0-9]*) ;;
+  *) version=unknown; unavailable "manifest.json has no valid version" ;;
+esac
+case $version in *[!0-9.]*) version=unknown; unavailable "manifest.json has no valid version" ;; esac
+
+# Downloads the four assets of the Release of this version into $1 and checks them.
+# Exits through unavailable() on any failure.
+fetch_verified() {
+  out=$1
+  tag=v$version
+  for name in $files SHA256SUMS provenance.sigstore.json; do
+    curl -fsSL --proto "=$proto" --proto-redir =https --connect-timeout 10 --max-time 180 \
+      --max-filesize 67108864 -o "$out/$name" "$base/$tag/$name" 2>/dev/null \
+      || unavailable "cannot download $name from the release $tag"
+  done
+
+  # SHA256SUMS must have exactly one line per file, and each file must match its line.
+  [ "$(wc -l <"$out/SHA256SUMS")" -eq 2 ] || unavailable "SHA256SUMS does not have two lines"
+  for name in $files; do
+    want=$(awk -v n="$name" 'NF == 2 && $2 == n && $1 ~ /^[0-9a-f]{64}$/ { print $1 }' "$out/SHA256SUMS")
+    [ -n "$want" ] || unavailable "SHA256SUMS does not name $name"
+    got=$(sha256sum "$out/$name" | cut -d' ' -f1)
+    [ "$got" = "$want" ] || unavailable "the checksum of $name does not match SHA256SUMS"
+  done
+
+  # The checksums come from the same Release as the files; the attestation, signed by GitHub for
+  # release.yml at this exact tag, is what shows who built them.
+  if [ "${BATTLESTATION_SKIP_ATTESTATION:-0}" = 1 ] && [ "${verify_only:-0}" != 1 ]; then
+    echo "battlestation: WARNING: BATTLESTATION_SKIP_ATTESTATION=1: the build attestation of the engine was NOT verified (checksums only)" >&2
+  elif command -v cosign >/dev/null 2>&1; then
+    for name in $files; do
+      cosign verify-blob-attestation --bundle "$out/provenance.sigstore.json" --type slsaprovenance1 \
+        --certificate-identity "https://github.com/$repo/.github/workflows/release.yml@refs/tags/$tag" \
+        --certificate-oidc-issuer https://token.actions.githubusercontent.com "$out/$name" >/dev/null 2>&1 \
+        || unavailable "the build attestation of $name is not valid for $repo at $tag"
+    done
+  else
+    unavailable "install cosign to verify the engine (or set BATTLESTATION_SKIP_ATTESTATION=1 to accept the checksums alone)"
+  fi
+}
+
+if [ "${1:-}" = --verify-only ]; then
+  [ $# -eq 2 ] && [ -d "$2" ] || unavailable "usage: run-engine --verify-only DIR"
+  verify_only=1
+  fetch_verified "$2"
+  exit 0
+fi
+
+if [ -x "$dir/engine" ] && [ "$(cat "$dir/engine.version" 2>/dev/null)" = "$version" ]; then
+  exec "$dir/engine" "$@"
+fi
+
+tmp=$(mktemp -d "$dir/.fetch.XXXXXX" 2>/dev/null) || unavailable "cannot write to $dir"
+trap 'rm -rf "$tmp"' EXIT INT TERM
+fetch_verified "$tmp"
+
+# The version mark goes first and last: while the pair is being swapped it names no version,
+# so an interrupted install is downloaded again instead of run.
+rm -f "$dir/engine.version"
+chmod 755 "$tmp/engine" "$tmp/liball_smi_amd.so"
+mv -f "$tmp/liball_smi_amd.so" "$dir/liball_smi_amd.so" || unavailable "cannot install $dir/liball_smi_amd.so"
+mv -f "$tmp/engine" "$dir/engine" || unavailable "cannot install $dir/engine"
+echo "$version" >"$dir/engine.version" || unavailable "cannot write $dir/engine.version"
+rm -rf "$tmp"
+trap - EXIT INT TERM
+exec "$dir/engine" "$@"

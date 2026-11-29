@@ -2,8 +2,10 @@
 
 var STRINGS = {
     "settings": "Ustawienia",
-    "config": "Config",
+    "config": "Konfiguracja",
     "backTip": "Wstecz (Backspace, Esc)",
+    "popOut": "Odłącz jako pływające okno",
+    "dockTip": "Zadokuj z powrotem na pasku",
     "language": "Język",
     "systemLanguage": "Automatycznie ({0})",
     "gpu": "GPU",
@@ -33,7 +35,9 @@ var STRINGS = {
     ],
     "runningNoModel": "gotowy",
     "ready": "Gotowy",
-    "proxy": "Proxy",
+    "bpOnPort": "BatteryProxy na {0}",
+    "bpAbout": "Gdy nie korzystasz z modelu, mocna karta graficzna może pozostać wyłączona, aby oszczędzać baterię. Włącza się sama, gdy o coś poprosisz model, i po pewnym czasie bez użycia znów się wyłącza. Lista zainstalowanych środowisk jest zapamiętywana i aktualizowana po naciśnięciu Odśwież.",
+    "bpEnable": "Włącz",
     "tokensPct": "{0} / {1} tokenów ({2}%)",
     "output": "Wyjście",
     "outGenerating": "generuje {0} / {1} tokenów ({2}%)",

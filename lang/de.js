@@ -2,8 +2,10 @@
 
 var STRINGS = {
     "settings": "Einstellungen",
-    "config": "Config",
+    "config": "Konfiguration",
     "backTip": "Zurück (Rücktaste, Esc)",
+    "popOut": "Als schwebendes Fenster lösen",
+    "dockTip": "Wieder an die Leiste andocken",
     "language": "Sprache",
     "systemLanguage": "Automatisch ({0})",
     "gpu": "GPU",
@@ -32,7 +34,9 @@ var STRINGS = {
     ],
     "runningNoModel": "bereit",
     "ready": "Bereit",
-    "proxy": "Proxy",
+    "bpOnPort": "BatteryProxy auf {0}",
+    "bpAbout": "Solange du kein Modell benutzt, kann die leistungsstarke Grafikkarte ausgeschaltet bleiben, um Akku zu sparen. Sie schaltet sich von selbst ein, wenn du ein Modell um etwas bittest, und geht nach einer Weile ohne Nutzung wieder schlafen. Die Liste deiner installierten Laufzeiten wird gespeichert und beim Drücken von Aktualisieren aktualisiert.",
+    "bpEnable": "Aktivieren",
     "tokensPct": "{0} / {1} Token ({2}%)",
     "output": "Ausgabe",
     "outGenerating": "generiert {0} / {1} Tokens ({2}%)",

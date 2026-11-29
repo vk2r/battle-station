@@ -12,6 +12,57 @@ Column {
   // Side padding of the runtimes section, the same as the gap above it.
   readonly property real inset: Style.space(10)
 
+  // Staged entrance, fades only: `launch` runs 0 to 1 each time the panel opens and drives five
+  // stages one after the other, never overlapping: 1 gauge outlines (rims, ticks, empty blocks),
+  // 2 static titles, 3 dynamic values (numbers, details and the filled blocks at their real level),
+  // 4 the Models / Apps / Free legend, 5 everything else. The panel header is not animated.
+  // Motion off (the bar's animations switch, as in Mission) skips it: launch stays 1.
+  property real launch: 1
+  // Each stage is a 0.35 s in-out sine swell and the next one starts 0.08 s later, while the
+  // previous one is still coming up: the order holds but the stages overlap. Total 0.67 s.
+  readonly property real stageSpan: 0.35 / 0.67
+  readonly property real stageStep: 0.08 / 0.67
+  readonly property real outlineIn: stage(0)
+  readonly property real titlesIn: stage(1)
+  readonly property real valuesIn: stage(2)
+  readonly property real legendIn: stage(3)
+  readonly property real restIn: stage(4)
+  // The levels fill up like a needle climbing: from the start of the values stage to the end
+  // of the entrance, the filled blocks grow from empty to their real level (ease-out).
+  readonly property real fillIn: {
+    if (page.launch >= 1) return 1
+    var t = clamp01((page.launch - 2 * page.stageStep) / (1 - 2 * page.stageStep))
+    return 1 - Math.pow(1 - t, 3)
+  }
+  function clamp01(v) { return Math.max(0, Math.min(1, v)) }
+  function stage(n) {
+    if (page.launch >= 1) return 1
+    var t = clamp01((page.launch - n * page.stageStep) / page.stageSpan)
+    return 0.5 - 0.5 * Math.cos(Math.PI * t)
+  }
+  function relight() {
+    launchAnim.stop()
+    if (!page.host.motionOn) { page.launch = 1; return }
+    page.launch = 0
+    launchAnim.start()
+  }
+  Component.onCompleted: if (page.host.surfaceOpen) page.relight()
+  Connections {
+    target: page.host
+    function onSurfaceOpenChanged() { if (page.host.surfaceOpen) page.relight() }
+  }
+  onOutlineInChanged: ring.requestPaint()
+  onValuesInChanged: ring.requestPaint()
+  onFillInChanged: ring.requestPaint()
+  NumberAnimation {
+    id: launchAnim
+    target: page
+    property: "launch"
+    from: 0
+    to: 1
+    duration: Style.duration(670)
+  }
+
   // Small sibling of the GPU gauge: one ring of square blocks, percent inside,
   // label and detail beside it. No dial marks, a single rim.
   component MiniGauge: Item {
@@ -24,6 +75,13 @@ Column {
     width: parent ? parent.width : 180
     height: miniRing.height
     onShownChanged: miniRing.requestPaint()
+    // The canvas bakes the fade into its colours, so it must repaint on every frame of it.
+    Connections {
+      target: page
+      function onOutlineInChanged() { miniRing.requestPaint() }
+      function onValuesInChanged() { miniRing.requestPaint() }
+      function onFillInChanged() { miniRing.requestPaint() }
+    }
 
     Canvas {
       id: miniRing
@@ -46,14 +104,18 @@ Column {
         var top = -Math.PI / 2
         c.lineCap = "butt"
         c.lineWidth = thickness
+        // Empty blocks and rim are outline (stage 1); the filled blocks climb to the level (stage 3).
+        var level = mini.shown * page.fillIn
         for (var i = 0; i < blocks; i++) {
-          c.strokeStyle = (i + 0.5) / blocks <= mini.shown ? Qt.rgba(fill.r, fill.g, fill.b, 0.85) : Qt.rgba(ink.r, ink.g, ink.b, 0.08)
+          var mid = (i + 0.5) / blocks
+          if (mid <= level) c.strokeStyle = Qt.rgba(fill.r, fill.g, fill.b, 0.85)
+          else c.strokeStyle = Qt.rgba(ink.r, ink.g, ink.b, 0.08 * page.outlineIn)
           c.beginPath()
           c.arc(cx, cy, outer - Style.space(2) - thickness / 2, top + i * step + gap / 2, top + (i + 1) * step - gap / 2, false)
           c.stroke()
         }
         c.lineWidth = Style.space(1)
-        c.strokeStyle = Qt.rgba(ink.r, ink.g, ink.b, 0.6)
+        c.strokeStyle = Qt.rgba(ink.r, ink.g, ink.b, 0.6 * page.outlineIn)
         c.beginPath(); c.arc(cx, cy, outer, 0, 2 * Math.PI); c.stroke()
       }
 
@@ -61,6 +123,7 @@ Column {
         anchors.centerIn: parent
         textFormat: Text.PlainText
         text: Math.round(mini.shown * 100) + "%"
+        opacity: page.valuesIn
         color: host.fg
         font.family: host.font
         font.pixelSize: Style.font.caption
@@ -75,6 +138,7 @@ Column {
       anchors.verticalCenter: miniRing.verticalCenter
       Text {
         width: parent.width
+        opacity: page.titlesIn
         textFormat: Text.PlainText
         elide: Text.ElideRight
         text: mini.label.toUpperCase()
@@ -87,6 +151,7 @@ Column {
       Text {
         visible: mini.detail !== ""
         width: parent.width
+        opacity: page.valuesIn
         textFormat: Text.PlainText
         elide: Text.ElideRight
         text: mini.detail
@@ -115,9 +180,18 @@ Column {
     onLlmChanged: ring.requestPaint()
     onOtherChanged: ring.requestPaint()
 
+    // Ring + minis form one block, centred when the panel is wider than it.
+    Item {
+      id: gaugeBlock
+      anchors.horizontalCenter: parent.horizontalCenter
+      anchors.top: parent.top
+      anchors.bottom: parent.bottom
+      width: Math.min(parent.width, parent.height + Style.space(16) + Style.space(200))
+    }
+
     Canvas {
       id: ring
-      anchors.left: parent.left
+      anchors.left: gaugeBlock.left
       anchors.verticalCenter: parent.verticalCenter
       width: parent.height
       height: width
@@ -140,18 +214,23 @@ Column {
         var step = 2 * Math.PI / blocks
         var gap = step * 0.22
         var top = -Math.PI / 2
+        // Blocks above the level are outline (stage 1); the filled ones climb to it (stage 3).
+        var real = Math.min(1, gauge.llm + gauge.other) * page.fillIn
 
         // The blocks: square-cut slabs, no rounding, no gradients.
         c.lineCap = "butt"
         c.lineWidth = thickness
         for (var i = 0; i < blocks; i++) {
           var middle = (i + 0.5) / blocks
-          c.strokeStyle = middle <= gauge.llm ? ring.accent
-            : middle <= gauge.llm + gauge.other ? inkAt(0.55) : inkAt(0.08)
+          var isLlm = middle <= gauge.llm && middle <= real
+          var isReal = middle <= real
+          c.strokeStyle = isLlm ? ring.accent : isReal ? inkAt(0.55) : inkAt(0.08)
+          c.globalAlpha = isReal ? 1 : page.outlineIn
           c.beginPath()
           c.arc(cx, cy, radius, top + i * step + gap / 2, top + (i + 1) * step - gap / 2, false)
           c.stroke()
         }
+        c.globalAlpha = page.outlineIn
 
         // Hard rims hugging the slabs, like a cast concrete collar.
         c.lineWidth = Style.space(2)
@@ -171,6 +250,7 @@ Column {
           c.lineTo(cx + Math.cos(angle) * (outer + Style.space(3) + tickLength), cy + Math.sin(angle) * (outer + Style.space(3) + tickLength))
           c.stroke()
         }
+        c.globalAlpha = 1
       }
     }
 
@@ -179,6 +259,7 @@ Column {
       spacing: 0
       Text {
         anchors.horizontalCenter: parent.horizontalCenter
+        opacity: page.titlesIn
         textFormat: Text.PlainText
         text: "GPU"
         color: host.dim
@@ -189,6 +270,7 @@ Column {
       }
       Text {
         anchors.horizontalCenter: parent.horizontalCenter
+        opacity: page.valuesIn
         textFormat: Text.PlainText
         text: host.gib(host.gpu.vram_used)
         color: host.fg
@@ -198,6 +280,7 @@ Column {
       }
       Text {
         anchors.horizontalCenter: parent.horizontalCenter
+        opacity: page.valuesIn
         textFormat: Text.PlainText
         text: "/ " + host.gib(host.gpu.vram_total) + " GIB"
         color: host.dim
@@ -207,6 +290,7 @@ Column {
       }
       Text {
         anchors.horizontalCenter: parent.horizontalCenter
+        opacity: page.titlesIn
         textFormat: Text.PlainText
         text: host.t("ringInUse").toUpperCase()
         color: host.dim
@@ -221,7 +305,7 @@ Column {
     Item {
       anchors.left: ring.right
       anchors.leftMargin: Style.space(16)
-      anchors.right: parent.right
+      anchors.right: gaugeBlock.right
       anchors.top: parent.top
       anchors.bottom: parent.bottom
       MiniGauge {
@@ -355,6 +439,7 @@ Column {
   // name and GiB, spread like justify-content: space-between.
   Item {
     id: vramRow
+    opacity: page.legendIn
     width: parent.width
     height: vramEntries.height
     // Zero shows as "0 MiB", not "0.0": JetBrains Mono's dotted zeros read as "8.8" at caption size.
@@ -416,6 +501,7 @@ Column {
 
   Text {
     textFormat: Text.PlainText
+    opacity: page.restIn
     visible: (host.stats.llm_spilled || 0) > 268435456
     width: parent.width
     wrapMode: Text.WordWrap
@@ -430,6 +516,7 @@ Column {
   // Title left, Refresh right (BatteryProxy on only).
   Item {
     x: page.inset
+    opacity: page.restIn
     width: parent.width - 2 * page.inset
     height: Math.max(runtimesHeader.implicitHeight, refreshButton.visible ? refreshButton.height : 0)
     visible: host.hasRuntimes || host.cached
@@ -469,6 +556,7 @@ Column {
       required property var modelData
       readonly property real pad: Style.space(8)
       x: page.inset
+      opacity: page.restIn
       width: page.width - 2 * page.inset
       height: block.implicitHeight + 2 * pad
       color: Qt.rgba(host.fg.r, host.fg.g, host.fg.b, 0.04)
@@ -507,7 +595,8 @@ Column {
             anchors.verticalCenter: parent.verticalCenter
             readonly property color tint: stopped ? host.dim : block.modelData.proxied || asleep ? host.okColor : host.warnColor
             text: !block.modelData.running || block.loaded ? host.runtimeState(block.modelData) : host.t("ready")
-            iconText: stopped ? "\udb81\udcdb" : asleep ? "\udb81\udcb2" : block.modelData.proxied ? "\udb81\udce1" : "\udb83\ude74"  // stop : sleep : swap-horizontal : arrow-left-right-bold
+            // BatteryProxy on: the same lightning bolt as its card title in Settings; off: no icon.
+            iconText: host.batteryProxy ? "󱐋" : ""  // lightning-bolt
             borderSpec: Border.controlSpec("hover-cursor", tint, tint)
             background: Qt.rgba(tint.r, tint.g, tint.b, 0.12)
             foreground: tint
@@ -517,7 +606,10 @@ Column {
             horizontalPadding: Style.space(6)
             verticalPadding: Style.space(2)
             // A click copies the port the panel reaches it on (BatteryProxy's or the official one).
-            tooltipText: String(block.modelData.port)
+            // Green with the bolt (through BatteryProxy) names it; otherwise just the port.
+            tooltipText: host.batteryProxy && (block.modelData.proxied || asleep)
+              ? host.t("bpOnPort", [block.modelData.port])
+              : String(block.modelData.port)
             onClicked: {
               if (!block.modelData.port) return
               Quickshell.execDetached(["wl-copy", String(block.modelData.port)])
@@ -642,8 +734,8 @@ Column {
           anchors.verticalCenter: parent.verticalCenter
           width: parent.width - (cardDetach.visible ? cardDetach.width + Style.space(8) : 0)
           wrapMode: Text.WordWrap
-          // With BatteryProxy on, the proxy's own usage instead of the runtime's.
-          readonly property var usage: block.modelData.proxied && block.modelData.proxy ? block.modelData.proxy : block.modelData
+          // The runtime's own usage, with or without BatteryProxy.
+          readonly property var usage: block.modelData
           text: [
             (usage.vram || 0) > 0
               ? host.t("rtVram", [host.mib(usage.vram)])
@@ -677,36 +769,6 @@ Column {
         }
         }
       }
-    }
-  }
-
-  PanelSeparator { width: parent.width; foreground: host.fg }
-
-  Item {
-    width: parent.width
-    height: detachButton.height
-
-    Button {
-      id: detachButton
-      visible: host.hasRuntimes
-      text: host.t("detach")
-      iconText: "󰇪"
-      bordered: true
-      foreground: host.fg
-      fontFamily: host.font
-      enabled: host.stats.active === true
-      tooltipText: host.t("freeGpuTip")
-      onClicked: Quickshell.execDetached(["bash", host.hostWidget.scriptDir + "/free-gpu.sh"])
-    }
-    Button {
-      id: traceButton
-      anchors.right: parent.right
-      text: host.t("trace")
-      iconText: "󰐰"
-      bordered: true
-      foreground: host.fg
-      fontFamily: host.font
-      onClicked: { host.close(); if (host.bar) host.bar.run("omarchy-launch-or-focus-tui btop") }
     }
   }
 }

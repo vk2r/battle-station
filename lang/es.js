@@ -2,8 +2,10 @@
 
 var STRINGS = {
     "settings": "Ajustes",
-    "config": "Config",
+    "config": "Configuración",
     "backTip": "Atrás (Retroceso, Esc)",
+    "popOut": "Desacoplar como ventana flotante",
+    "dockTip": "Acoplar de nuevo a la barra",
     "language": "Idioma",
     "systemLanguage": "Automático ({0})",
     "gpu": "GPU",
@@ -32,7 +34,9 @@ var STRINGS = {
     ],
     "runningNoModel": "preparado",
     "ready": "Preparado",
-    "proxy": "Proxy",
+    "bpOnPort": "BatteryProxy en {0}",
+    "bpAbout": "Mientras no usas un modelo, la tarjeta gráfica potente puede quedarse apagada para ahorrar batería. Se enciende sola cuando le pides algo a un modelo y vuelve a apagarse tras un rato sin uso. La lista de motores instalados se recuerda y se actualiza al pulsar Actualizar.",
+    "bpEnable": "Activar",
     "tokensPct": "{0} / {1} tokens ({2}%)",
     "output": "Salida",
     "outGenerating": "generando {0} / {1} tokens ({2}%)",

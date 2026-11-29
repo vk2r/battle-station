@@ -2,8 +2,10 @@
 
 var STRINGS = {
     "settings": "Configurações",
-    "config": "Config",
+    "config": "Configuração",
     "backTip": "Voltar (Backspace, Esc)",
+    "popOut": "Destacar como janela flutuante",
+    "dockTip": "Acoplar de volta à barra",
     "language": "Idioma",
     "systemLanguage": "Automático ({0})",
     "gpu": "GPU",
@@ -32,7 +34,9 @@ var STRINGS = {
     ],
     "runningNoModel": "pronto",
     "ready": "Pronto",
-    "proxy": "Proxy",
+    "bpOnPort": "BatteryProxy em {0}",
+    "bpAbout": "Enquanto você não usa um modelo, a placa de vídeo potente pode ficar desligada para economizar bateria. Ela liga sozinha quando você pede algo a um modelo e volta a desligar depois de um tempo sem uso. A lista de runtimes instalados é lembrada e atualizada ao pressionar Atualizar.",
+    "bpEnable": "Ativar",
     "tokensPct": "{0} / {1} tokens ({2}%)",
     "output": "Saída",
     "outGenerating": "gerando {0} / {1} tokens ({2}%)",

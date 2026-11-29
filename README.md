@@ -8,7 +8,7 @@ BattleStation is a small Omarchy bar widget that monitors your hardware. If you 
 
 ## Install
 
-Requires Omarchy Quattro on x86_64. Nothing needs to be compiled: the engine ships prebuilt.
+Requires Omarchy Quattro on x86_64. Nothing needs to be compiled: on first run the plugin downloads the prebuilt engine of its version from the GitHub Release and checks it.
 
 ```sh
 omarchy plugin add https://github.com/vk2r/battle-station
@@ -24,6 +24,7 @@ omarchy plugin enable io.github.vk2r.battle-station
   - **Intel (Arc / Iris Xe):** the `i915` or `xe` kernel driver.
 
   Without a supported GPU, the CPU, RAM and runtime information still works.
+- **`cosign`**, to check that the downloaded engine was built from this source (`sudo pacman -S cosign`), and **`curl`** to download it.
 - **`btop`**, for the **Trace** button and the right click.
 - **`curl`, `jq` and systemd** (user session), used by **Detach**. They are normally already present on Omarchy.
 - **Optional, only if you use them:**
@@ -45,7 +46,7 @@ omarchy plugin enable io.github.vk2r.battle-station
 - **GPU memory per runtime** is taken from the GPU's per-process memory, so the bar can show how much VRAM the models hold, separate from the other apps.
 - **The interface only draws.** The bar widget and the panel are QML; they show whatever the latest snapshot says, and the only action that changes anything is **Detach**.
 
-The bundled binaries are built by GitHub Actions and carry a build provenance attestation, so you can check that they come from this source (`gh attestation verify bin/engine --repo vk2r/battle-station`). More details, including how to rebuild the engine, are in [DEVELOPMENT.md](DEVELOPMENT.md).
+The engine is built by GitHub Actions for each version and carries a build provenance attestation; the plugin runs it only after checking it. More details, including how to build the engine yourself, are in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ## Usage
 

@@ -2,8 +2,10 @@
 
 var STRINGS = {
     "settings": "Réglages",
-    "config": "Config",
+    "config": "Configuration",
     "backTip": "Retour (Retour arrière, Échap)",
+    "popOut": "Détacher en fenêtre flottante",
+    "dockTip": "Rattacher à la barre",
     "language": "Langue",
     "systemLanguage": "Automatique ({0})",
     "gpu": "GPU",
@@ -32,7 +34,9 @@ var STRINGS = {
     ],
     "runningNoModel": "prêt",
     "ready": "Prêt",
-    "proxy": "Proxy",
+    "bpOnPort": "BatteryProxy sur {0}",
+    "bpAbout": "Tant que vous n'utilisez pas de modèle, la carte graphique puissante peut rester éteinte pour économiser la batterie. Elle se rallume toute seule quand vous demandez quelque chose à un modèle, puis se rendort après un moment sans utilisation. La liste de vos moteurs installés est mémorisée et mise à jour quand vous appuyez sur Actualiser.",
+    "bpEnable": "Activer",
     "tokensPct": "{0} / {1} jetons ({2}%)",
     "output": "Sortie",
     "outGenerating": "génère {0} / {1} jetons ({2}%)",

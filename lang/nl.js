@@ -2,8 +2,10 @@
 
 var STRINGS = {
     "settings": "Instellingen",
-    "config": "Config",
+    "config": "Configuratie",
     "backTip": "Terug (Backspace, Esc)",
+    "popOut": "Losmaken als zwevend venster",
+    "dockTip": "Weer vastzetten aan de balk",
     "language": "Taal",
     "systemLanguage": "Automatisch ({0})",
     "gpu": "GPU",
@@ -32,7 +34,9 @@ var STRINGS = {
     ],
     "runningNoModel": "gereed",
     "ready": "Gereed",
-    "proxy": "Proxy",
+    "bpOnPort": "BatteryProxy op {0}",
+    "bpAbout": "Zolang je geen model gebruikt, kan de krachtige videokaart uit blijven om batterij te sparen. Hij gaat vanzelf aan zodra je een model iets vraagt en gaat na een tijdje zonder gebruik weer uit. De lijst met geïnstalleerde runtimes wordt onthouden en bijgewerkt als je op Vernieuwen drukt.",
+    "bpEnable": "Inschakelen",
     "tokensPct": "{0} / {1} tokens ({2}%)",
     "output": "Uitvoer",
     "outGenerating": "genereert {0} / {1} tokens ({2}%)",

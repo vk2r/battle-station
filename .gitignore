@@ -5,4 +5,8 @@ app/target/
 /development
 
 .env
-/bin/engine
+
+# The engine is never committed: bin/run-engine downloads it from the GitHub Release
+# of the plugin's version (or `mise run build` makes one here).
+/bin/*
+!/bin/run-engine
