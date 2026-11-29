@@ -130,6 +130,103 @@ Column {
     PanelSeparator { width: parent.width; foreground: host.fg }
   }
 
+  // BatteryProxy card: what it does, and the switch in its footer.
+  Rectangle {
+    id: proxyCard
+    readonly property real pad: Style.space(12)
+    width: parent.width
+    height: proxyBlock.implicitHeight + 2 * pad
+    color: Qt.rgba(host.fg.r, host.fg.g, host.fg.b, 0.04)
+    border.width: 1
+    border.color: Qt.rgba(host.fg.r, host.fg.g, host.fg.b, 0.2)
+
+    Column {
+      id: proxyBlock
+      x: proxyCard.pad
+      y: proxyCard.pad
+      width: proxyCard.width - 2 * proxyCard.pad
+      spacing: Style.space(6)
+
+      // Title in the Enable check's colour, with a lightning bolt.
+      Row {
+        spacing: Style.space(6)
+        Text {
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          text: "󱐋"  // lightning-bolt
+          color: host.okColor
+          font.family: host.font
+          font.pixelSize: Style.font.body
+        }
+        Text {
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          text: "BatteryProxy"
+          color: host.okColor
+          font.family: host.font
+          font.pixelSize: Style.font.body
+          font.bold: true
+        }
+      }
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        horizontalAlignment: Text.AlignJustify
+        text: host.t("bpAbout")
+        color: host.dim
+        font.family: host.font
+        font.pixelSize: Style.font.caption
+      }
+      // Extra room above and below the footer rule, on top of the column spacing.
+      Item {
+        width: parent.width
+        height: footerRule.height + 2 * Style.space(6)
+        PanelSeparator {
+          id: footerRule
+          width: parent.width
+          anchors.verticalCenter: parent.verticalCenter
+          foreground: host.fg
+        }
+      }
+      Item {
+        width: parent.width
+        height: Math.max(configButton.height, enableCheck.height)
+
+        // Opens the user's runtime configuration in the default file manager; scripts/open-config.sh
+        // copies in each preconfigured runtime file the user does not have yet.
+        Button {
+          id: configButton
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          text: host.t("config").toUpperCase()
+          iconText: "\udb81\udf70"  // folder-open
+          // Drawn like the card Detach: border and fill always on.
+          borderSpec: Border.controlSpec("hover-cursor", host.fg, Color.accent)
+          background: Style.hoverFillFor(host.fg, Color.accent)
+          foreground: host.fg
+          fontFamily: host.font
+          fontSize: Style.font.caption
+          horizontalPadding: Style.space(6)
+          verticalPadding: Style.space(2)
+          onClicked: {
+            host.close()
+            Quickshell.execDetached(["bash", host.hostWidget.scriptDir + "/open-config.sh"])
+          }
+        }
+        SettingCheck {
+          id: enableCheck
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          label: host.t("bpEnable").toUpperCase()
+          tint: host.okColor
+          checked: host.batteryProxy
+          onToggled: host.setBatteryProxy(!host.batteryProxy)
+        }
+      }
+    }
+  }
+
   // Widget: interface language.
   Column {
     width: parent.width
@@ -281,103 +378,6 @@ Column {
           tint: Color.accent
           checked: host.showModels
           onToggled: host.setBarVisible("showModels", !host.showModels)
-        }
-      }
-    }
-
-    // BatteryProxy card: what it does, and the switch in its footer.
-    Rectangle {
-      id: proxyCard
-      readonly property real pad: Style.space(12)
-      width: parent.width
-      height: proxyBlock.implicitHeight + 2 * pad
-      color: Qt.rgba(host.fg.r, host.fg.g, host.fg.b, 0.04)
-      border.width: 1
-      border.color: Qt.rgba(host.fg.r, host.fg.g, host.fg.b, 0.2)
-
-      Column {
-        id: proxyBlock
-        x: proxyCard.pad
-        y: proxyCard.pad
-        width: proxyCard.width - 2 * proxyCard.pad
-        spacing: Style.space(6)
-
-        // Title in the Enable check's colour, with a lightning bolt.
-        Row {
-          spacing: Style.space(6)
-          Text {
-            anchors.verticalCenter: parent.verticalCenter
-            textFormat: Text.PlainText
-            text: "󱐋"  // lightning-bolt
-            color: host.okColor
-            font.family: host.font
-            font.pixelSize: Style.font.body
-          }
-          Text {
-            anchors.verticalCenter: parent.verticalCenter
-            textFormat: Text.PlainText
-            text: "BatteryProxy"
-            color: host.okColor
-            font.family: host.font
-            font.pixelSize: Style.font.body
-            font.bold: true
-          }
-        }
-        Text {
-          width: parent.width
-          textFormat: Text.PlainText
-          wrapMode: Text.WordWrap
-          horizontalAlignment: Text.AlignJustify
-          text: host.t("bpAbout")
-          color: host.dim
-          font.family: host.font
-          font.pixelSize: Style.font.caption
-        }
-        // Extra room above and below the footer rule, on top of the column spacing.
-        Item {
-          width: parent.width
-          height: footerRule.height + 2 * Style.space(6)
-          PanelSeparator {
-            id: footerRule
-            width: parent.width
-            anchors.verticalCenter: parent.verticalCenter
-            foreground: host.fg
-          }
-        }
-        Item {
-          width: parent.width
-          height: Math.max(configButton.height, enableCheck.height)
-
-          // Opens the user's runtime configuration in the default file manager; scripts/open-config.sh
-          // copies in each preconfigured runtime file the user does not have yet.
-          Button {
-            id: configButton
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-            text: host.t("config").toUpperCase()
-            iconText: "\udb81\udf70"  // folder-open
-            // Drawn like the card Detach: border and fill always on.
-            borderSpec: Border.controlSpec("hover-cursor", host.fg, Color.accent)
-            background: Style.hoverFillFor(host.fg, Color.accent)
-            foreground: host.fg
-            fontFamily: host.font
-            fontSize: Style.font.caption
-            horizontalPadding: Style.space(6)
-            verticalPadding: Style.space(2)
-            onClicked: {
-              host.close()
-              Quickshell.execDetached(["bash", host.hostWidget.scriptDir + "/open-config.sh"])
-            }
-          }
-          SettingCheck {
-            id: enableCheck
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            label: host.t("bpEnable").toUpperCase()
-            tint: host.okColor
-            checked: host.batteryProxy
-            onToggled: host.setBatteryProxy(!host.batteryProxy)
-          }
         }
       }
     }

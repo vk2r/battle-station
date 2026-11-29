@@ -1,5 +1,7 @@
 # Development notes
 
+English | [Español](DEVELOPMENT.es.md)
+
 Usage is in [README.md](README.md); this file covers what you need to change the plugin.
 
 ## Setup
@@ -32,6 +34,7 @@ mise run publish -- v1.2.0   # the same, after setting that version in manifest.
 - **Context and output buffers.** llama.cpp: tokens from `/slots`, with the KV-cache size projected once per model load by `llama-fit-params` (CPU only). vLLM: KV-cache fill from `/metrics`, no output limit. Ollama and LM Studio: configured context size only.
 - **Installed or not** is checked about once a minute (command on `PATH`, systemd unit or `~/.lmstudio`), so a runtime never installed shows _not installed_ instead of _stopped_.
 - **Hybrid laptops** (two display adapters in `/sys/class/drm` plus a portable chassis or a battery, read from sysfs only, never from the GPU): the engine validates the runtimes once (the check above plus a readable configuration: the defaults in `app/runtimes/<id>.toml`, `llama.toml` for llama.cpp, with the user's optional `$XDG_CONFIG_HOME/battlestation/runtimes/<id>.toml` (default `~/.config`) laid on top key by key; the user file holds only what it changes, so plugin updates keep reaching the rest), keeps the result in `$XDG_STATE_HOME/battlestation/engines.json` (default `~/.local/state`) and stops rescanning. BatteryProxy on (Settings) does the same on any machine. The panel's Refresh button, next to RUNTIMES, shows in both cases; it writes `refresh` to the engine's stdin and the engine validates again. The snapshot carries `hybrid`, `cached` (hybrid or BatteryProxy) and `validated` (Unix time). `BATTLESTATION_HYBRID=1|0` forces the detection and `BATTLESTATION_CONFIG_DIR` points at another defaults folder.
+- **User services taken over.** When `engine proxy` starts and the process on a runtime's upstream port lives in a user unit (cgroup `user@UID.service/.../X.service`, a real unit file that is `enabled` or `disabled`) and the runtime's `[lifecycle] mode` is `child`, `app/src/units.rs` records the unit and whether it was enabled and active in `$XDG_STATE_HOME/battlestation/units.json` (before touching it), runs `systemctl --user disable` and `stop`, and the runtime behaves as `systemd-user` with that unit (the user's TOML is never written). System services (`system.slice`), scopes and transient or static units are never taken, and there is no sudo. SIGUSR1 (sent by `stop_running`, i.e. BatteryProxy turned off in Settings, or by `engine restore`) makes the proxy put the units back (enable if it was enabled, start or stop to match) and delete the file; with no proxy running the engine does the same from the file. SIGTERM (bar restart, another widget's engine) leaves them taken and does not stop them on exit; the next `engine proxy` reads the file, keeps them disabled and carries on, so a dead proxy never strands a unit for good.
 - **Detach** runs `scripts/free-gpu.sh`; it only touches user systemd units, never root.
 
 ## Settings and languages

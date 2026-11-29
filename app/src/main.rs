@@ -21,6 +21,7 @@ mod hybrid;
 mod procs;
 mod proxy;
 mod runtimes;
+mod units;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -317,6 +318,7 @@ fn primary(runtime: &Value) -> Value {
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("proxy") => return proxy::main(),
+        Some("restore") => return proxy::restore_main(),
         Some("detach") => {
             std::process::exit(if proxy::detach_main(std::env::args().nth(2).as_deref()) { 0 } else { 1 });
         }

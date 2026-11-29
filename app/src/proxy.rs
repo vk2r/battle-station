@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::{http, hybrid, procs};
+use crate::{http, hybrid, procs, units};
 
 const HEAD_LIMIT: usize = 64 << 10;
 const BODY_LIMIT: usize = 512 << 20;
@@ -28,6 +28,9 @@ const BODY_LIMIT: usize = 512 << 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Settings turned BatteryProxy off (SIGUSR1): the user services it took go back as they were. A plain
+/// SIGTERM (the bar restarting, another widget's engine) leaves them taken, for the next BatteryProxy.
+static RESTORE: AtomicBool = AtomicBool::new(false);
 
 /// A start request for the spawner thread, with where to send the child.
 type Spawn = (Command, mpsc::Sender<std::io::Result<Child>>);
@@ -65,6 +68,8 @@ struct Lifecycle {
     start_timeout: Duration,
     stop_timeout: Duration,
     stop_on_exit: bool,
+    /// A user service BatteryProxy took over (see `units`): `mode` and `unit` come from it.
+    taken: bool,
 }
 
 #[derive(Debug, Default)]
@@ -175,6 +180,7 @@ impl Config {
             start_timeout: millis(table, "lifecycle.start_timeout_ms", 60_000),
             stop_timeout: millis(table, "lifecycle.stop_timeout_ms", 10_000),
             stop_on_exit: text(table, "lifecycle.on_proxy_exit") == "stop",
+            taken: false,
         };
         let idle_after = value(table, "idle.after").and_then(toml::Value::as_str).and_then(duration);
         Some(Config {
@@ -801,11 +807,24 @@ pub fn ensure_running() {
     }
 }
 
-/// Stop BatteryProxy (Settings turned it off); it stops the runtimes it started.
+/// Stop BatteryProxy (Settings turned it off): it stops the runtimes it started and puts back the user
+/// services it took. Without a BatteryProxy to do it, the saved state is restored here.
 pub fn stop_running() {
     if let Some(pid) = running() {
         // SAFETY: plain kill(2) on a pid just checked to be our own `engine proxy`.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+        unsafe { libc::kill(pid, libc::SIGUSR1) };
+    } else {
+        units::restore_all(&units::state_path());
+    }
+}
+
+/// `engine restore`: put the user services BatteryProxy took back as they were, by hand.
+pub fn restore_main() {
+    if let Some(pid) = running() {
+        // SAFETY: as in stop_running.
+        unsafe { libc::kill(pid, libc::SIGUSR1) };
+    } else {
+        units::restore_all(&units::state_path());
     }
 }
 
@@ -832,6 +851,37 @@ extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
+extern "C" fn on_restore(_: libc::c_int) {
+    RESTORE.store(true, Ordering::SeqCst);
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// A runtime whose upstream a user service keeps running becomes `systemd-user` with that unit,
+/// unless the user's own file picked another mode. A unit taken before (BatteryProxy restarted) is
+/// kept; one whose runtime no longer qualifies goes back.
+fn adopt(id: &'static str, config: &mut Config, saved: &mut units::Units, path: &std::path::Path) {
+    if config.lifecycle.mode != "child" {
+        if let Some(taken) = saved.remove(id) {
+            units::put_back(&taken);
+            units::save(path, saved);
+        }
+        return;
+    }
+    let unit = match saved.get(id) {
+        Some(taken) => {
+            units::keep(taken);
+            Some(taken.unit.clone())
+        }
+        None => units::take(id, config.upstream, saved, path),
+    };
+    if let Some(unit) = unit {
+        log(id, &format!("takes over {unit} (user service): started on a model call, stopped when idle"));
+        config.lifecycle.mode = "systemd-user".into();
+        config.lifecycle.unit = unit;
+        config.lifecycle.taken = true;
+    }
+}
+
 /// `engine proxy`: listen on every runtime's `[proxy]` port until SIGTERM.
 pub fn main() {
     if let Some(pid) = running() {
@@ -846,13 +896,16 @@ pub fn main() {
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGUSR1, on_restore as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     let (defaults, user) = (hybrid::config_dir(), hybrid::user_dir());
+    let units_path = units::state_path();
+    let mut saved = units::load(&units_path);
     let mut runtimes = Vec::new();
     for (id, _) in crate::RUNTIMES {
-        let Some(config) = hybrid::config(&defaults, &user, id).as_ref().and_then(Config::parse) else {
+        let Some(mut config) = hybrid::config(&defaults, &user, id).as_ref().and_then(Config::parse) else {
             log(id, "no valid configuration, skipped");
             continue;
         };
@@ -864,6 +917,7 @@ pub fn main() {
             }
         };
         log(id, &format!("listening on {}:{} -> {}", config.host, config.port, config.upstream));
+        adopt(id, &mut config, &mut saved, &units_path);
         let state =
             State { inflight: 0, last_use: Instant::now(), idled: false, child: None, remembered: HashMap::new() };
         let runtime = Arc::new(Runtime { config, state: Mutex::new(state), starting: Mutex::new(()) });
@@ -887,9 +941,13 @@ pub fn main() {
         }
     }
     for runtime in &runtimes {
-        if runtime.config.lifecycle.stop_on_exit {
+        // A taken unit stays as it is: the next BatteryProxy picks it up, or Settings puts it back.
+        if runtime.config.lifecycle.stop_on_exit && !runtime.config.lifecycle.taken {
             runtime.stop();
         }
+    }
+    if RESTORE.load(Ordering::SeqCst) {
+        units::restore_all(&units_path);
     }
     if std::fs::read_to_string(&pid_path).is_ok_and(|pid| pid.trim() == std::process::id().to_string()) {
         let _ = std::fs::remove_file(&pid_path);

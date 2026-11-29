@@ -171,7 +171,7 @@ fn total(metrics: &Metrics, name: &str) -> f64 {
 }
 
 /// stdout + stderr of `command`, killed after `timeout`.
-fn run_output(command: &mut Command, timeout: Duration) -> Option<String> {
+pub(crate) fn run_output(command: &mut Command, timeout: Duration) -> Option<String> {
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
@@ -494,6 +494,12 @@ impl Runtimes {
                     .any(|unit| UNIT_DIRS.iter().any(|dir| Path::new(&expand(&format!("{dir}/{unit}"))).exists()))
                 || paths.iter().any(|path| Path::new(&expand(path)).exists());
             found.insert(runtime, hit);
+        }
+        // A user service BatteryProxy took over is a runtime that exists, wherever its binary is.
+        for id in crate::units::load(&crate::units::state_path()).into_keys() {
+            if let Some(runtime) = HINTS.iter().find(|hint| hint.0 == id) {
+                found.insert(runtime.0, true);
+            }
         }
         found
     }
