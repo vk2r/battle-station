@@ -13,7 +13,7 @@ BattleStation es un pequeño widget para la barra de Omarchy que monitoriza tu h
 
 ## Instalación
 
-Requiere Omarchy Quattro en x86_64. No hay que compilar nada: en la primera ejecución el plugin descarga el motor precompilado de su versión desde la GitHub Release y lo verifica.
+Requiere Omarchy Quattro en x86_64. No hay que compilar ni descargar nada: el plugin trae el motor precompilado de su versión, compilado y atestado por la GitHub Release.
 
 ```sh
 omarchy plugin add https://github.com/vk2r/battle-station.git --enable
@@ -30,7 +30,6 @@ omarchy plugin enable io.github.vk2r.battle-station
 
   Sin una GPU compatible, la información de CPU, RAM y runtimes sigue funcionando.
 
-- **`cosign`**, para comprobar que el motor descargado se compiló a partir de este código fuente (`sudo pacman -S cosign`), y **`curl`** para descargarlo.
 - **`btop`**, para el botón **Traza** y el clic derecho.
 - **`curl`, `jq` y systemd** (sesión de usuario), usados por **Desacoplar**. Normalmente ya están presentes en Omarchy.
 - **Opcional, solo si los usas:**

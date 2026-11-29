@@ -3,8 +3,8 @@ name: Release
 # Pushing a tag vX.Y.Z builds the engine and its AMD companion from that commit and tests them
 # (job build, read-only token, no secrets), then a second job that never checks out or runs
 # repository code attests the built files with GitHub's build provenance and publishes the Release.
-# Nothing is committed back: bin/run-engine downloads the engine of the plugin's exact version
-# from that Release.
+# Nothing is committed back from here: scripts/publish.sh verifies that Release and commits its files
+# to bin/ in the commit that main receives, so the plugin comes with its engine.
 on:
   push:
     tags: ["v*"]

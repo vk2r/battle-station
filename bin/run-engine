@@ -1,9 +1,10 @@
 #!/bin/sh
 # Starts the engine that belongs to this plugin's version (manifest.json) and nothing else.
 # Run by EngineHub.qml as `sh bin/run-engine [engine args]`.
-#   1. bin/engine, if bin/engine.version names the manifest version (a Release downloaded before,
-#      or a build made here by `mise run build`);
-#   2. otherwise it downloads engine, liball_smi_amd.so, SHA256SUMS and provenance.sigstore.json from
+#   1. bin/engine, if bin/engine.version names the manifest version: the engine that comes with the
+#      plugin (scripts/publish.sh commits it to main from the verified Release), or a build made here
+#      by `mise run build`. This is the normal path and it downloads nothing;
+#   2. otherwise (a checkout without its engine) it downloads engine, liball_smi_amd.so, SHA256SUMS and provenance.sigstore.json from
 #      https://github.com/vk2r/battle-station/releases/download/v<version>/, checks both checksums AND
 #      the build attestation (made by release.yml for that tag, checked with cosign), and only then
 #      installs and runs it.

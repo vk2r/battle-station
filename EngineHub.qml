@@ -17,7 +17,7 @@ Scope {
   // Every widget reads the same shell.json entry, so the first one speaks for all.
   readonly property string gpuSetting: consumers.length > 0 ? String(consumers[0].gpuSetting) : "auto"
   readonly property bool batteryProxy: consumers.length > 0 && consumers[0].batteryProxy === true
-  // run-engine starts the engine of this plugin's version, downloading and checking it the first time.
+  // run-engine starts the engine of this plugin's version (bin/engine, which comes with the plugin).
   readonly property string runEngine: Qt.resolvedUrl("bin/run-engine").toString().replace(/^file:\/\//, "")
 
   // Floating mode of the panel: its state lives in this widget's own shell.json

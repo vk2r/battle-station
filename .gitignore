@@ -6,7 +6,7 @@ app/target/
 
 .env
 
-# The engine is never committed: bin/run-engine downloads it from the GitHub Release
-# of the plugin's version (or `mise run build` makes one here).
+# The engine is not committed on dev (`mise run build` makes one here). scripts/publish.sh adds the
+# engine of the verified GitHub Release to bin/ in the commit that main receives.
 /bin/*
 !/bin/run-engine

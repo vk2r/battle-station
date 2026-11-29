@@ -1,5 +1,5 @@
 # Build toolchain for the engine (bin/engine). Running the plugin needs none of it:
-# bin/run-engine downloads the engine of the plugin's version from its GitHub Release.
+# main carries the engine of the plugin's version in bin/ (scripts/publish.sh adds it from the Release).
 #   mise install        install the tools below
 #   mise run build      build bin/engine and bin/liball_smi_amd.so here instead
 #   mise run publish    publish the version in manifest.json (see scripts/publish.sh)
