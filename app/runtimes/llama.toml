@@ -76,7 +76,7 @@ paths = [
 max_latency_ms = 500
 
 # Last answer kept for while the runtime is down.
-remember = ["/models", "/v1/models"]
+remember = ["/models", "/v1/models", "/props"]
 
 [quiet.synthesize]
 "/health" = { status = "ok" }

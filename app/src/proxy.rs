@@ -1226,6 +1226,8 @@ mod tests {
     fn every_models_list_is_remembered() {
         let listed_for = |id: &str, path: &str| listed(&shipped(id).remember, path);
         assert!(listed_for("llamacpp", "/models") && listed_for("llamacpp", "/v1/models"));
+        // Pi lists unloaded presets only when /props says the router autoloads them.
+        assert!(listed_for("llamacpp", "/props"));
         assert!(listed_for("ollama", "/api/tags") && listed_for("ollama", "/v1/models"));
         for path in ["/v1/models", "/api/v0/models", "/api/v1/models"] {
             assert!(listed_for("lmstudio", path), "{path}");
@@ -1300,7 +1302,7 @@ mod tests {
         runtime.keep("/v1/models", br#"{"data":[{"id":"stale"}]}"#.to_vec());
         let (status, body) = post(&runtime, "/battlestation/refresh");
         assert!(status.contains("200"), "{status}");
-        assert_eq!(body, r#"{"refreshed":2,"slept":false}"#);
+        assert_eq!(body, r#"{"refreshed":3,"slept":false}"#);
         assert_eq!(runtime.state().remembered["/v1/models"], br#"{"data":[{"id":"real"}]}"#);
         assert_eq!(runtime.state().inflight, 0);
     }
