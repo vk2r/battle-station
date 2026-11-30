@@ -593,8 +593,12 @@ Column {
             readonly property bool stopped: !block.modelData.running && !asleep
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            readonly property color tint: stopped ? host.dim : block.modelData.proxied || asleep ? host.okColor : host.warnColor
-            text: !block.modelData.running || block.loaded ? host.runtimeState(block.modelData) : host.t("ready")
+            // While Refresh reads the runtimes again (its button disabled): yellow, "Updating".
+            readonly property bool refreshing: host.refreshing
+            readonly property color tint: refreshing ? host.warnColor
+              : stopped ? host.dim : block.modelData.proxied || asleep ? host.okColor : host.warnColor
+            text: refreshing ? host.t("proxyRefreshing")
+              : !block.modelData.running || block.loaded ? host.runtimeState(block.modelData) : host.t("ready")
             // BatteryProxy on: the same lightning bolt as its card title in Settings; off: no icon.
             iconText: host.batteryProxy ? "󱐋" : ""  // lightning-bolt
             borderSpec: Border.controlSpec("hover-cursor", tint, tint)

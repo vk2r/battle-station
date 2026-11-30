@@ -40,7 +40,7 @@ Panel {
   }
   // The new check shows up as a new validation time; the timer covers one in the same second.
   onValidatedChanged: refreshing = false
-  Timer { id: refreshGuard; interval: 4000; onTriggered: root.refreshing = false }
+  Timer { id: refreshGuard; interval: 150000; onTriggered: root.refreshing = false }
   readonly property color fg: Color.popups.text
   readonly property color dim: Qt.darker(fg, 1.45)
   readonly property string font: root.bar ? root.bar.fontFamily : Style.font.family

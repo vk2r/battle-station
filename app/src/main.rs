@@ -94,6 +94,17 @@ impl Engine {
         self.saved = Some(saved);
     }
 
+    /// BatteryProxy ports of the runtimes that are installed and configured, for Refresh.
+    fn wake_targets(&self) -> Vec<(&'static str, u16)> {
+        let Some(ports) = &self.proxy_ports else { return Vec::new() };
+        let available = hybrid::validate(&Runtimes::scan(), &hybrid::config_dir(), &hybrid::user_dir()).available();
+        ports
+            .iter()
+            .filter(|(id, _)| available.get(*id).copied().unwrap_or(false))
+            .map(|(id, port)| (*id, *port))
+            .collect()
+    }
+
     /// Installed engines: the saved check with BatteryProxy (validated when there is none), the
     /// periodic scan otherwise.
     fn installed(&mut self) -> HashMap<&'static str, bool> {
@@ -284,6 +295,24 @@ impl Engine {
     }
 }
 
+/// How long Refresh waits for one runtime: past the longest `start_timeout_ms` shipped.
+const REFRESH_WAIT: Duration = Duration::from_secs(310);
+
+/// Refresh with BatteryProxy: ask each runtime's proxy, in parallel, to wake it and read its
+/// lists (`POST /battlestation/refresh`), then ask the engine loop to validate again.
+fn wake_runtimes(targets: Vec<(&'static str, u16)>, done: mpsc::Sender<String>) {
+    std::thread::spawn(move || {
+        let waiting: Vec<_> = targets
+            .into_iter()
+            .map(|(_, port)| std::thread::spawn(move || http::post_wait(port, "/battlestation/refresh", REFRESH_WAIT)))
+            .collect();
+        for thread in waiting {
+            let _ = thread.join();
+        }
+        let _ = done.send("validate".into());
+    });
+}
+
 fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }
@@ -380,12 +409,20 @@ fn main() {
         if once {
             return;
         }
-        // A Refresh request cuts the wait short: validate, then answer with a fresh snapshot.
-        if let Ok(request) = requests.recv_timeout(interval) {
-            if request.trim() == "refresh" {
-                engine.validate();
+        // A Refresh request cuts the wait short. With BatteryProxy it first has every installed
+        // runtime read for real (waking the sleeping ones) in the background, so snapshots keep
+        // flowing; "validate" then comes back through the channel and shows the new check.
+        let mut pending: Vec<String> = requests.recv_timeout(interval).into_iter().collect();
+        pending.extend(requests.try_iter());
+        for request in pending {
+            match request.trim() {
+                "refresh" => match engine.wake_targets() {
+                    targets if targets.is_empty() => engine.validate(),
+                    targets => wake_runtimes(targets, commands.clone()),
+                },
+                "validate" => engine.validate(),
+                _ => {}
             }
-            while requests.try_recv().is_ok() {}
         }
     }
 }

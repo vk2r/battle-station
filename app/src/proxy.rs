@@ -731,8 +731,51 @@ impl Runtime {
                 }
                 self.state().idled = true;
             }
+            ("POST", "refresh") => {
+                // The panel's Refresh: wake the runtime, read its lists for real and, when it
+                // was asleep and nothing else is using it, put it back to sleep right away.
+                let was_up = self.up();
+                self.begin();
+                match self.ensure_up() {
+                    Ok(()) => {
+                        let fetched = self.fill();
+                        let slept = !was_up && self.sleep_after_refresh();
+                        respond(stream, 200, &json!({"refreshed": fetched, "slept": slept}));
+                    }
+                    Err(message) => {
+                        log(&self.config.id, &message);
+                        error(stream, 503, &message);
+                    }
+                }
+                self.end();
+            }
             _ => error(stream, 404, "unknown BatteryProxy route"),
         }
+    }
+
+    /// After a Refresh that woke the runtime: the `[idle]` action now instead of after the idle
+    /// time, unless another call is using it. True when it was put back to sleep.
+    fn sleep_after_refresh(&self) -> bool {
+        let action = self.config.idle_action.clone();
+        if self.state().inflight > 1 || !self.has_work(&action) {
+            return false;
+        }
+        log(&self.config.id, &format!("refreshed: {action}"));
+        self.release(&action);
+        self.state().idled = true;
+        true
+    }
+
+    /// Fetch every `remember` path from the runtime and keep the answers; how many arrived.
+    fn fill(&self) -> usize {
+        let mut fetched = 0;
+        for path in self.config.remember.iter().filter(|path| !path.contains('{')) {
+            if let Some(body) = http::get(self.config.upstream, path) {
+                self.keep(path, body);
+                fetched += 1;
+            }
+        }
+        fetched
     }
 
     /// A `[quiet] remember` GET while the runtime is up: fetched whole, kept, and passed on.
@@ -779,11 +822,7 @@ impl Runtime {
         }
         let runtime = Arc::clone(self);
         std::thread::spawn(move || {
-            for path in runtime.config.remember.iter().filter(|path| !path.contains('{')) {
-                if let Some(body) = http::get(runtime.config.upstream, path) {
-                    runtime.keep(path, body);
-                }
-            }
+            runtime.fill();
         });
     }
 
@@ -1236,5 +1275,76 @@ mod tests {
         let state = runtime.state();
         assert_eq!(state.remembered["/v1/models"], br#"{"data":[{"id":"qwen"}]}"#);
         assert!(state.remembered.contains_key("/models") && state.primed);
+    }
+
+    /// POST `path` through `runtime.handle`; returns status line and body.
+    fn post(runtime: &Arc<Runtime>, path: &str) -> (String, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        write!(client, "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        let (server, _) = listener.accept().unwrap();
+        runtime.handle(server);
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        (head.lines().next().unwrap().to_string(), body.to_string())
+    }
+
+    #[test]
+    fn refresh_reads_the_real_lists_from_a_runtime_that_is_up() {
+        let mut runtime = sleeping("llamacpp", None);
+        let port = fake_upstream(r#"{"data":[{"id":"real"}]}"#);
+        let inner = Arc::get_mut(&mut runtime).unwrap();
+        inner.config.upstream = port;
+        inner.config.probe = String::new();
+        runtime.keep("/v1/models", br#"{"data":[{"id":"stale"}]}"#.to_vec());
+        let (status, body) = post(&runtime, "/battlestation/refresh");
+        assert!(status.contains("200"), "{status}");
+        assert_eq!(body, r#"{"refreshed":2,"slept":false}"#);
+        assert_eq!(runtime.state().remembered["/v1/models"], br#"{"data":[{"id":"real"}]}"#);
+        assert_eq!(runtime.state().inflight, 0);
+    }
+
+    #[test]
+    fn refresh_wakes_a_sleeping_runtime_and_reports_when_it_cannot() {
+        let mut runtime = sleeping("llamacpp", None);
+        let marker = std::env::temp_dir().join(format!("bp-refresh-{}", std::process::id()));
+        let inner = Arc::get_mut(&mut runtime).unwrap();
+        inner.config.probe = String::new();
+        inner.config.lifecycle.mode = "daemon".into();
+        inner.config.lifecycle.start = vec![vec!["touch".into(), marker.display().to_string()]];
+        inner.config.lifecycle.start_timeout = Duration::from_millis(300);
+        let (status, body) = post(&runtime, "/battlestation/refresh");
+        assert!(marker.exists(), "start command did not run");
+        assert!(status.contains("503") && body.contains("did not become ready"), "{status} {body}");
+        assert_eq!(runtime.state().inflight, 0);
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn refresh_puts_a_woken_runtime_back_to_sleep_unless_another_call_uses_it() {
+        let mut runtime = sleeping("llamacpp", None);
+        let marker = std::env::temp_dir().join(format!("bp-slept-{}", std::process::id()));
+        let inner = Arc::get_mut(&mut runtime).unwrap();
+        inner.config.upstream = fake_upstream("{}");
+        inner.config.idle_action = "stop".into();
+        inner.config.lifecycle.mode = "daemon".into();
+        inner.config.lifecycle.stop = vec![vec!["touch".into(), marker.display().to_string()]];
+        runtime.begin();
+        runtime.begin();
+        assert!(!runtime.sleep_after_refresh() && !marker.exists(), "another call is using it");
+        runtime.end();
+        assert!(runtime.sleep_after_refresh() && marker.exists());
+        assert!(runtime.state().idled);
+        runtime.end();
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn quiet_routes_still_do_not_wake_a_sleeping_runtime() {
+        let runtime = sleeping("llamacpp", None);
+        runtime.keep("/v1/models", b"{\"data\":[]}".to_vec());
+        assert!(ask(&runtime, "/v1/models").0.contains("200"));
+        assert!(!runtime.up() && runtime.state().inflight == 0);
     }
 }

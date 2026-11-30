@@ -28,6 +28,7 @@ var STRINGS = {
     "ctx": "{0} ktx",
     "stopped": "Zatrzymany",
     "proxyAsleep": "Uśpiony",
+    "proxyRefreshing": "Aktualizowanie",
     "modelsLoaded": [
         "1 model",
         "{0} modele",

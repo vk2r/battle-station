@@ -123,6 +123,32 @@ pub fn post_json(port: u16, path: &str, body: &Value) -> Option<Value> {
     serde_json::from_slice(&request("POST", port, path, None, Some(&body.to_string()))?).ok()
 }
 
+/// Status of a local POST with no body, waiting up to `wait` for the answer (BatteryProxy's
+/// Refresh, which may have to start a runtime first).
+pub fn post_wait(port: u16, path: &str, wait: Duration) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + wait;
+    let mut stream = TcpStream::connect_timeout(&local(port), TIMEOUT).ok()?;
+    stream.set_write_timeout(Some(TIMEOUT)).ok()?;
+    let request =
+        format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1)))).ok()?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => raw.extend_from_slice(&chunk[..read]),
+            Err(_) => return None,
+        }
+        if raw.len() > HEADER_LIMIT {
+            return None;
+        }
+    }
+    parse(&raw)
+}
+
 pub fn port_open(port: u16) -> bool {
     TcpStream::connect_timeout(&local(port), Duration::from_millis(200)).is_ok()
 }
