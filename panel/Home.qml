@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Home page: GPU gauge, system rings, memory legend and one block per runtime.
@@ -198,7 +199,7 @@ Column {
       readonly property int blocks: 40
       readonly property real thickness: Style.space(20)
       readonly property real tickLength: Style.space(8)
-      property color accent: Color.accent
+      property color accent: Commons.Color.accent
       property color ink: host.fg
       onAccentChanged: requestPaint()
       onInkChanged: requestPaint()
@@ -445,7 +446,7 @@ Column {
     // Zero shows as "0 MiB", not "0.0": JetBrains Mono's dotted zeros read as "8.8" at caption size.
     function amount(bytes) { return (bytes || 0) > 0 ? host.gib(bytes) + " GiB" : "0 MiB" }
     readonly property var entries: (host.hasRuntimes ? [
-      { title: host.t("colModels"), swatch: Color.accent, outlined: false, amount: amount(host.stats.llm_vram) }
+      { title: host.t("colModels"), swatch: Commons.Color.accent, outlined: false, amount: amount(host.stats.llm_vram) }
     ] : []).concat([
       { title: host.t("colApps"), swatch: Qt.rgba(host.fg.r, host.fg.g, host.fg.b, 0.5), outlined: false,
         amount: amount(host.stats.other_vram) },
@@ -506,7 +507,7 @@ Column {
     width: parent.width
     wrapMode: Text.WordWrap
     text: host.t("spilled", [host.gib(host.stats.llm_spilled)])
-    color: Color.urgent
+    color: Commons.Color.urgent
     font.family: host.font
     font.pixelSize: Style.font.caption
   }
@@ -534,8 +535,8 @@ Column {
       visible: host.cached
       text: host.t("refresh")
       // Always drawn as the kit draws a button under the cursor: border and fill.
-      borderSpec: Border.controlSpec("hover-cursor", host.fg, Color.accent)
-      background: Style.hoverFillFor(host.fg, Color.accent)
+      borderSpec: Border.controlSpec("hover-cursor", host.fg, Commons.Color.accent)
+      background: Style.hoverFillFor(host.fg, Commons.Color.accent)
       foreground: host.fg
       fontFamily: host.font
       fontSize: Style.font.caption
@@ -759,8 +760,8 @@ Column {
           anchors.verticalCenter: parent.verticalCenter
           text: host.t("detach")
           // Drawn like Refresh: border and fill always on.
-          borderSpec: Border.controlSpec("hover-cursor", host.fg, Color.accent)
-          background: Style.hoverFillFor(host.fg, Color.accent)
+          borderSpec: Border.controlSpec("hover-cursor", host.fg, Commons.Color.accent)
+          background: Style.hoverFillFor(host.fg, Commons.Color.accent)
           foreground: host.fg
           fontFamily: host.font
           fontSize: Style.font.caption

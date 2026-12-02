@@ -4,6 +4,7 @@ import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "I18n.js" as I18n
 import "panel"
@@ -41,7 +42,7 @@ Panel {
   // The new check shows up as a new validation time; the timer covers one in the same second.
   onValidatedChanged: refreshing = false
   Timer { id: refreshGuard; interval: 150000; onTriggered: root.refreshing = false }
-  readonly property color fg: Color.popups.text
+  readonly property color fg: Commons.Color.popups.text
   readonly property color dim: Qt.darker(fg, 1.45)
   readonly property string font: root.bar ? root.bar.fontFamily : Style.font.family
 
@@ -53,7 +54,7 @@ Panel {
   }
   // Same green / yellow / orange / red levels as the bar chip.
   function levelColor(fraction) {
-    return root.hostWidget && root.hostWidget.levelColor ? root.hostWidget.levelColor(fraction) : Color.accent
+    return root.hostWidget && root.hostWidget.levelColor ? root.hostWidget.levelColor(fraction) : Commons.Color.accent
   }
   function tokens(value) {
     value = Number(value || 0)
@@ -106,7 +107,7 @@ Panel {
   // Colours for the runtime cards' Ready box: a fixed green, since some themes set their
   // green to a yellow, and the theme's yellow level.
   readonly property color okColor: "#9cba64"
-  readonly property color warnColor: root.hostWidget ? root.hostWidget.levelPalette.yellow : Color.accent
+  readonly property color warnColor: root.hostWidget ? root.hostWidget.levelPalette.yellow : Commons.Color.accent
 
 
   readonly property bool motionOn: root.hostWidget && root.hostWidget.bar
@@ -271,7 +272,7 @@ Panel {
               preferredRendererType: Shape.CurveRenderer
 
               ShapePath {
-                strokeColor: Color.accent
+                strokeColor: Commons.Color.accent
                 strokeWidth: 2
                 fillColor: "transparent"
                 capStyle: ShapePath.SquareCap
@@ -279,7 +280,7 @@ Panel {
                 PathSvg { path: "M2 7 V2 H7 M17 2 H22 V7 M22 17 V22 H17 M7 22 H2 V17" }
               }
               ShapePath {
-                strokeColor: Color.accent
+                strokeColor: Commons.Color.accent
                 strokeWidth: 1.75
                 fillColor: "transparent"
                 capStyle: ShapePath.SquareCap
@@ -287,7 +288,7 @@ Panel {
               }
               ShapePath {
                 strokeColor: "transparent"
-                fillColor: Color.accent
+                fillColor: Commons.Color.accent
                 PathSvg { path: "M11 11 H13 V13 H11 Z" }
               }
             }

@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../components"
 import "../I18n.js" as I18n
@@ -59,7 +60,7 @@ Column {
         visible: settingCheck.checked
         textFormat: Text.PlainText
         text: "\udb80\udd2c"  // check
-        color: Color.popups.background
+        color: Commons.Color.popups.background
         font.family: host.font
         font.pixelSize: Style.font.caption
       }
@@ -202,8 +203,8 @@ Column {
           text: host.t("config").toUpperCase()
           iconText: "\udb81\udf70"  // folder-open
           // Drawn like the card Detach: border and fill always on.
-          borderSpec: Border.controlSpec("hover-cursor", host.fg, Color.accent)
-          background: Style.hoverFillFor(host.fg, Color.accent)
+          borderSpec: Border.controlSpec("hover-cursor", host.fg, Commons.Color.accent)
+          background: Style.hoverFillFor(host.fg, Commons.Color.accent)
           foreground: host.fg
           fontFamily: host.font
           fontSize: Style.font.caption
@@ -375,7 +376,7 @@ Column {
         }
         SettingCheck {
           label: host.t("barModels")
-          tint: Color.accent
+          tint: Commons.Color.accent
           checked: host.showModels
           onToggled: host.setBarVisible("showModels", !host.showModels)
         }
