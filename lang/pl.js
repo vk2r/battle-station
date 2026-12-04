@@ -55,7 +55,7 @@ var STRINGS = {
     "context": "Kontekst",
     "rtVram": "VRAM {0}",
     "rtInRam": "(+{0} GiB w RAM)",
-    "rtRam": "RAM {0}",
+    "rtRam": "CACHE {0}",
     "detach": "Odłącz",
     "trace": "Ślad",
     "freeGpuTip": "Wyładuj modele",
