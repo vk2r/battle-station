@@ -53,6 +53,8 @@ struct Engine {
     saved: Option<Saved>,
     /// BatteryProxy on (Settings): the runtimes are read through its ports, not their own.
     proxy_ports: Option<BTreeMap<&'static str, u16>>,
+    /// The idle timeout picked in the panel's settings, on top of every runtime's `[idle] after`.
+    proxy_idle: Option<Duration>,
     cpus: f64,
     last_cpu: Option<(u64, u64)>,
     last_ticks: HashMap<String, u64>,
@@ -60,10 +62,11 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(preferred_gpu: Option<String>, battery_proxy: bool) -> Self {
+    fn new(preferred_gpu: Option<String>, battery_proxy: bool, idle_secs: Option<u64>) -> Self {
+        let proxy_idle = idle_secs.map(Duration::from_secs);
         // BatteryProxy outlives the engine: started while the setting is on, stopped when it is off.
         if battery_proxy {
-            proxy::ensure_running();
+            proxy::ensure_running(proxy_idle);
         } else {
             proxy::stop_running();
         }
@@ -79,6 +82,7 @@ impl Engine {
             cached: battery_proxy,
             saved: None,
             proxy_ports,
+            proxy_idle,
             cpus: std::thread::available_parallelism().map_or(1, |cpus| cpus.get()) as f64,
             last_cpu: None,
             last_ticks: HashMap::new(),
@@ -169,7 +173,7 @@ impl Engine {
         // Another widget's engine (BatteryProxy off there) stops the shared proxy when it starts:
         // with it gone every proxy port is dead and the cards lose their data. Start it again.
         if self.proxy_ports.is_some() {
-            proxy::ensure_running();
+            proxy::ensure_running(self.proxy_idle);
         }
         self.gpu.refresh();
         let now = Instant::now();
@@ -356,6 +360,7 @@ fn main() {
     let mut once = false;
     let mut preferred_gpu = None;
     let mut battery_proxy = false;
+    let mut idle_timeout = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -364,6 +369,9 @@ fn main() {
             "--gpu" => preferred_gpu = args.next(),
             // BatteryProxy is on in the panel's settings.
             "--battery-proxy" => battery_proxy = true,
+            // The idle timeout picked in the panel's settings, in seconds; on top of every
+            // runtime's `[idle] after`. An unreadable value leaves the toml values alone.
+            "--idle-timeout" => idle_timeout = args.next().and_then(|value| value.parse::<u64>().ok()),
             _ => {}
         }
     }
@@ -371,7 +379,7 @@ fn main() {
     let interval = Duration::from_secs_f64(interval.max(0.2));
     // A panic inside a snapshot is reported as an error line, not on stderr.
     std::panic::set_hook(Box::new(|_| {}));
-    let mut engine = Engine::new(preferred_gpu, battery_proxy);
+    let mut engine = Engine::new(preferred_gpu, battery_proxy, idle_timeout);
     let _ = catch_unwind(AssertUnwindSafe(|| engine.snapshot())); // prime CPU counters
     std::thread::sleep(if once { Duration::from_millis(500) } else { interval.min(Duration::from_secs(1)) });
     let stdout = std::io::stdout();
@@ -421,6 +429,13 @@ fn main() {
                     targets => wake_runtimes(targets, commands.clone()),
                 },
                 "validate" => engine.validate(),
+                // A timeout picked in Settings while running: BatteryProxy takes it without a restart.
+                command if command.starts_with("idle ") => {
+                    if let Ok(secs) = command["idle ".len()..].trim().parse::<u64>() {
+                        engine.proxy_idle = Some(Duration::from_secs(secs));
+                        proxy::set_idle(engine.proxy_idle);
+                    }
+                }
                 _ => {}
             }
         }

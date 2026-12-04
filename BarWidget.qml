@@ -128,6 +128,25 @@ Ui.BarWidget {
     root.bar.shell.updateEntryInline(root.moduleName, next)
   }
 
+  // BatteryProxy's idle timeout in seconds, picked on its settings card: how long a runtime goes
+  // without calls before its idle action runs, on top of every runtime's own `[idle] after`.
+  // The default removes the key, like the other settings; the engine gets it as --idle-timeout.
+  readonly property int idleTimeoutDefault: 90
+  function clampIdleTimeout(seconds) {
+    var value = Math.round(Number(seconds))
+    if (!isFinite(value) || value <= 0) value = root.idleTimeoutDefault
+    return Math.max(10, Math.min(3600, value))
+  }
+  readonly property int batteryProxyIdle: root.clampIdleTimeout(root.setting("bpIdleTimeout", root.idleTimeoutDefault))
+  function setBatteryProxyIdle(seconds) {
+    if (!root.bar || !root.bar.shell || typeof root.bar.shell.updateEntryInline !== "function") return
+    var next = Object.assign({}, root.settings || {})
+    var value = root.clampIdleTimeout(seconds)
+    if (value === root.idleTimeoutDefault) delete next.bpIdleTimeout
+    else next.bpIdleTimeout = value
+    root.bar.shell.updateEntryInline(root.moduleName, next)
+  }
+
   readonly property bool loadShown: root.hasGpuLoad && root.showLoad
   readonly property bool ringShown: root.showModels && root.modelsFraction > 0
   readonly property int meterCount: (root.showCpu ? 1 : 0) + (root.showRam ? 1 : 0) + (root.loadShown ? 1 : 0) + (root.ringShown ? 1 : 0)

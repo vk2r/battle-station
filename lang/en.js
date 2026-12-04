@@ -38,6 +38,7 @@ var STRINGS = {
     "bpOnPort": "BatteryProxy on {0}",
     "bpAbout": "While you are not using a model, the powerful graphics card can stay switched off to save battery. It wakes up on its own when you ask a model for something, and goes back to sleep after a while without use. Your list of installed runtimes is remembered and updated when you press Refresh.",
     "bpEnable": "Enable",
+    "bpTimeoutTip": "Seconds idle before the GPU sleeps",
     "tokensPct": "{0} / {1} tokens ({2}%)",
     "output": "Output",
     "outGenerating": "generating {0} / {1} tokens ({2}%)",

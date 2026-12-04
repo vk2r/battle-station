@@ -14,7 +14,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -631,7 +631,7 @@ impl Runtime {
 
     /// Run `[idle] action` once the runtime has gone `[idle] after` without calls.
     fn check_idle(&self) {
-        let Some(after) = self.config.idle_after else { return };
+        let Some(after) = idle_override().or(self.config.idle_after) else { return };
         let action = self.config.idle_action.as_str();
         // Idled, yet the runtime is up again without a call through here (someone started it
         // directly): count the idle time from now and stop it like any other idle runtime.
@@ -891,6 +891,53 @@ fn pid_file() -> PathBuf {
     PathBuf::from(base).join("battlestation/proxy.pid")
 }
 
+/// `$XDG_STATE_HOME/battlestation/proxy.idle` (beside the state file): the idle timeout picked in
+/// Settings, in seconds, written by the engine. BatteryProxy reads it every two seconds and applies
+/// it on top of every runtime's `[idle] after`, without restarting; no file means the toml values.
+fn idle_file() -> PathBuf {
+    hybrid::state_file().with_file_name("proxy.idle")
+}
+
+/// The idle timeout in `idle_file`, if it names one.
+fn read_idle() -> Option<Duration> {
+    let secs = std::fs::read_to_string(idle_file()).ok()?.trim().parse::<u64>().ok()?;
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+/// The idle timeout BatteryProxy applies now, in seconds; 0 for the toml values.
+static IDLE_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn idle_override() -> Option<Duration> {
+    Some(IDLE_SECS.load(Ordering::SeqCst)).filter(|secs| *secs > 0).map(Duration::from_secs)
+}
+
+/// Take the timeout in `idle_file`, logging a change.
+fn reload_idle() {
+    let secs = read_idle().map_or(0, |after| after.as_secs());
+    if IDLE_SECS.swap(secs, Ordering::SeqCst) != secs {
+        let shown = if secs > 0 { format!("{secs} s") } else { "the runtimes' own".into() };
+        log("proxy", &format!("idle timeout: {shown}"));
+    }
+}
+
+/// Hand BatteryProxy the idle timeout picked in Settings (`None`: the toml values). It takes it
+/// within two seconds; the file is only written when it changes.
+pub fn set_idle(idle: Option<Duration>) {
+    let path = idle_file();
+    match idle {
+        Some(after) if read_idle() != Some(after) => {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, after.as_secs().to_string());
+        }
+        None if path.exists() => {
+            let _ = std::fs::remove_file(&path);
+        }
+        _ => {}
+    }
+}
+
 /// The pid of a live `engine proxy`, if the pid file names one.
 fn running() -> Option<i32> {
     let pid = std::fs::read_to_string(pid_file()).ok()?.trim().parse::<i32>().ok()?;
@@ -901,8 +948,10 @@ fn running() -> Option<i32> {
 }
 
 /// Start BatteryProxy unless it already runs: detached, in its own process group, logging to
-/// `$XDG_STATE_HOME/battlestation/proxy.log`.
-pub fn ensure_running() {
+/// `$XDG_STATE_HOME/battlestation/proxy.log`. `idle` is the timeout picked in Settings: a running
+/// proxy takes a new one without restarting.
+pub fn ensure_running(idle: Option<Duration>) {
+    set_idle(idle);
     if running().is_some() {
         return;
     }
@@ -1013,6 +1062,9 @@ pub fn main() {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
+    // The idle timeout picked in Settings, on top of every runtime's `[idle] after`; checked again
+    // every two seconds below.
+    reload_idle();
     let (defaults, user) = (hybrid::config_dir(), hybrid::user_dir());
     let units_path = units::state_path();
     let mut saved = units::load(&units_path);
@@ -1022,7 +1074,16 @@ pub fn main() {
             log(id, "no valid configuration, skipped");
             continue;
         };
-        let listener = match TcpListener::bind((config.host.as_str(), config.port)) {
+        // A proxy being replaced may still hold the port for a moment while it exits.
+        let mut bound = TcpListener::bind((config.host.as_str(), config.port));
+        for _ in 0..30 {
+            if !matches!(&bound, Err(error) if error.kind() == std::io::ErrorKind::AddrInUse) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            bound = TcpListener::bind((config.host.as_str(), config.port));
+        }
+        let listener = match bound {
             Ok(listener) => listener,
             Err(error) => {
                 log(id, &format!("cannot listen on {}:{}: {error}", config.host, config.port));
@@ -1056,6 +1117,7 @@ pub fn main() {
         std::thread::sleep(Duration::from_millis(250));
         ticks += 1;
         if ticks.is_multiple_of(8) {
+            reload_idle();
             for runtime in &runtimes {
                 runtime.check_idle();
                 runtime.prime();

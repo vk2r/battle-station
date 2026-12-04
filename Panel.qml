@@ -104,6 +104,8 @@ Panel {
   function setBarVisible(key, on) { if (root.hostWidget) root.hostWidget.setBarVisible(key, on) }
   readonly property bool batteryProxy: root.hostWidget ? root.hostWidget.batteryProxy : false
   function setBatteryProxy(on) { if (root.hostWidget) root.hostWidget.setBatteryProxy(on) }
+  readonly property int batteryProxyIdle: root.hostWidget ? root.hostWidget.batteryProxyIdle : 90
+  function setBatteryProxyIdle(seconds) { if (root.hostWidget) root.hostWidget.setBatteryProxyIdle(seconds) }
   // Colours for the runtime cards' Ready box: a fixed green, since some themes set their
   // green to a yellow, and the theme's yellow level.
   readonly property color okColor: "#9cba64"

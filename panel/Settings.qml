@@ -29,6 +29,141 @@ Column {
     font.letterSpacing: 1
   }
 
+  // BatteryProxy's idle timeout: a compact number input in the card's footer, with up / down
+  // arrows like a web number field (also the arrow keys and the wheel), 10 s a step. Typed text is
+  // committed on Enter or when it loses focus; invalid text reverts to the stored value and the
+  // number is clamped to 10..3600 seconds like the widget clamps it too.
+  component TimeoutField: Item {
+    id: field
+    property int seconds: 90
+    readonly property int step: 10
+    signal committed(int seconds)
+
+    readonly property int boxWidth: Style.space(56)
+    implicitWidth: boxWidth
+    // Disabled (no typing, arrows, keys or wheel), it dims like an unchecked SettingCheck.
+    opacity: field.enabled ? 1 : 0.4
+    Behavior on opacity { NumberAnimation { duration: 160 } }
+    implicitHeight: box.height
+
+    function clamp(value) { return Math.max(10, Math.min(3600, value)) }
+    function commit() {
+      var raw = input.text.trim()
+      var value = Math.round(Number(raw))
+      if (raw === "" || !isFinite(value)) {
+        input.text = String(field.seconds)
+        return
+      }
+      value = field.clamp(value)
+      input.text = String(value)
+      if (value !== field.seconds) field.committed(value)
+    }
+    // An arrow, key or wheel step: from the typed value if there is one, saved at once.
+    function stepBy(direction) {
+      var current = Math.round(Number(input.text.trim()))
+      if (!isFinite(current) || input.text.trim() === "") current = field.seconds
+      input.text = String(field.clamp(current + direction * field.step))
+      field.commit()
+    }
+
+    BorderSurface {
+      id: box
+      anchors.verticalCenter: parent.verticalCenter
+      width: field.boxWidth
+      height: input.implicitHeight + 2 * (Border.top(borderSpec) + Style.space(2))
+      readonly property bool hot: boxArea.containsMouse || upArea.containsMouse || downArea.containsMouse
+      color: Style.controlFill(input.activeFocus, box.hot, host.fg, Commons.Color.accent)
+      borderSpec: Border.controlSpec(input.activeFocus ? "focus" : (box.hot ? "hover-cursor" : "normal"), host.fg, Commons.Color.accent)
+      radius: Style.cornerRadius
+
+      TextInput {
+        id: input
+        anchors.left: parent.left
+        anchors.leftMargin: Style.space(4)
+        anchors.right: arrows.left
+        anchors.verticalCenter: parent.verticalCenter
+        text: String(field.seconds)
+        color: host.fg
+        font.family: host.font
+        font.pixelSize: Style.font.caption
+        horizontalAlignment: TextInput.AlignHCenter
+        validator: IntValidator { bottom: 0; top: 9999 }
+        selectByMouse: true
+        onEditingFinished: field.commit()
+        Keys.onReturnPressed: field.commit()
+        Keys.onEnterPressed: field.commit()
+        Keys.onUpPressed: field.stepBy(1)
+        Keys.onDownPressed: field.stepBy(-1)
+      }
+
+      MouseArea {
+        id: boxArea
+        anchors.fill: input
+        // Hover, cursor and wheel only: clicks reach the TextInput, which takes focus and places the caret.
+        acceptedButtons: Qt.NoButton
+        hoverEnabled: true
+        cursorShape: Qt.IBeamCursor
+        onWheel: function(wheel) { field.stepBy(wheel.angleDelta.y > 0 ? 1 : -1) }
+      }
+
+      // Up / down arrows at the right edge, one above the other.
+      Column {
+        id: arrows
+        anchors.right: parent.right
+        anchors.rightMargin: Style.space(2)
+        anchors.verticalCenter: parent.verticalCenter
+        width: Style.space(12)
+
+        Text {
+          width: parent.width
+          height: box.height / 2 - Style.space(1)
+          horizontalAlignment: Text.AlignHCenter
+          verticalAlignment: Text.AlignVCenter
+          textFormat: Text.PlainText
+          text: "󰍠"  // menu-up
+          color: upArea.containsMouse ? Commons.Color.accent : host.dim
+          font.family: host.font
+          font.pixelSize: Style.font.caption
+          MouseArea {
+            id: upArea
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: field.stepBy(1)
+          }
+        }
+        Text {
+          width: parent.width
+          height: box.height / 2 - Style.space(1)
+          horizontalAlignment: Text.AlignHCenter
+          verticalAlignment: Text.AlignVCenter
+          textFormat: Text.PlainText
+          text: "󰍝"  // menu-down
+          color: downArea.containsMouse ? Commons.Color.accent : host.dim
+          font.family: host.font
+          font.pixelSize: Style.font.caption
+          MouseArea {
+            id: downArea
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: field.stepBy(-1)
+          }
+        }
+      }
+    }
+
+    PanelToolTip {
+      visible: box.hot
+      text: host.t("bpTimeoutTip")
+      fontFamily: host.font
+    }
+
+    // Follow the stored value when it changes elsewhere; not while being edited, so typing is not
+    // overwritten mid-keystroke.
+    onSecondsChanged: if (!input.activeFocus) input.text = String(field.seconds)
+  }
+
   // Checkbox for the Plugin section: a square check and the meter's
   // name in the colour its bar uses. `checked` stays bound to the
   // setting; toggling only emits, so the bar reacts through it.
@@ -192,7 +327,7 @@ Column {
       }
       Item {
         width: parent.width
-        height: Math.max(configButton.height, enableCheck.height)
+        height: Math.max(configButton.height, enableCheck.height, timeoutField.height)
 
         // Opens the user's runtime configuration in the default file manager; scripts/open-config.sh
         // copies in each preconfigured runtime file the user does not have yet.
@@ -217,12 +352,24 @@ Column {
         }
         SettingCheck {
           id: enableCheck
-          anchors.right: parent.right
+          anchors.right: timeoutField.left
+          anchors.rightMargin: Style.space(10)
           anchors.verticalCenter: parent.verticalCenter
           label: host.t("bpEnable").toUpperCase()
           tint: host.okColor
           checked: host.batteryProxy
           onToggled: host.setBatteryProxy(!host.batteryProxy)
+        }
+        // The idle timeout, right of Enable: seconds a runtime stays without calls before its idle
+        // action runs (stopping or unloading the model, sleeping the GPU).
+        TimeoutField {
+          id: timeoutField
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          // Only with BatteryProxy on: the timeout is its own.
+          enabled: host.batteryProxy
+          seconds: host.batteryProxyIdle
+          onCommitted: function(seconds) { host.setBatteryProxyIdle(seconds) }
         }
       }
     }

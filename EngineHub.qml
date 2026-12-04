@@ -17,6 +17,8 @@ Scope {
   // Every widget reads the same shell.json entry, so the first one speaks for all.
   readonly property string gpuSetting: consumers.length > 0 ? String(consumers[0].gpuSetting) : "auto"
   readonly property bool batteryProxy: consumers.length > 0 && consumers[0].batteryProxy === true
+  // The idle timeout picked on BatteryProxy's settings card; the engine passes it to the proxy.
+  readonly property int batteryProxyIdle: consumers.length > 0 ? consumers[0].batteryProxyIdle : 90
   // run-engine starts the engine of this plugin's version (bin/engine, which comes with the plugin).
   readonly property string runEngine: Qt.resolvedUrl("bin/run-engine").toString().replace(/^file:\/\//, "")
 
@@ -145,7 +147,7 @@ Scope {
     // reads the runtimes through BatteryProxy's ports.
     command: ["sh", hub.runEngine]
       .concat(hub.gpuSetting !== "" && hub.gpuSetting !== "auto" ? ["--gpu", hub.gpuSetting] : [])
-      .concat(hub.batteryProxy ? ["--battery-proxy"] : [])
+      .concat(hub.batteryProxy ? ["--battery-proxy", "--idle-timeout", String(hub.batteryProxyIdle)] : [])
     stdout: SplitParser {
       onRead: function(line) {
         try {
@@ -174,6 +176,9 @@ Scope {
   }
   onGpuSettingChanged: hub.restartEngine()
   onBatteryProxyChanged: hub.restartEngine()
+  // A new timeout goes to the running engine on stdin, which hands it to BatteryProxy at once; the
+  // command line above carries it to the next start.
+  onBatteryProxyIdleChanged: if (collector.running && hub.batteryProxy) collector.write("idle " + hub.batteryProxyIdle + "\n")
   function restartEngine() {
     if (consumers.length === 0) return
     if (collector.running) { stopped = true; collector.running = false }
