@@ -143,7 +143,7 @@ En un portátil con GPU dedicada, simplemente preguntar a un runtime por su esta
 - **En el panel**, un runtime en espera detrás de BatteryProxy muestra **⚡ Preparado**; su tooltip indica en qué puerto escucha BatteryProxy.
 - BatteryProxy se ejecuta aparte del motor del widget, así que reiniciar la barra no detiene tus runtimes. Desactivarlo en Ajustes lo detiene.
 
-**Configuración.** Cada runtime tiene un archivo TOML preconfigurado en el plugin (`app/runtimes/`): puertos, el comando que lo arranca, qué peticiones lo despiertan, el tiempo de inactividad y qué hacer cuando está inactivo. **Configuración** en Ajustes los copia a `~/.config/battlestation/runtimes/` y abre esa carpeta. Tu archivo se superpone al del plugin clave por clave, así que puedes dejar en él solo lo que cambies (por ejemplo `[idle] after = "5m"`, o la ruta absoluta de `llama-server`) y seguir recibiendo las actualizaciones del plugin para el resto. vLLM lee sus ajustes de `vllm serve` de `~/vllm/config.yaml`.
+**Configuración.** Cada runtime tiene un archivo TOML preconfigurado en el plugin (`app/runtimes/`): puertos, el comando que lo arranca, qué peticiones lo despiertan, el tiempo de inactividad y qué hacer cuando está inactivo. **Configuración** en Ajustes los copia a `~/.config/battlestation/runtimes/` y abre esa carpeta; **Preguntar a la IA** abre ahí tu agente de IA por defecto de Omarchy, listo para ayudarte a editarlos. Tu archivo se superpone al del plugin clave por clave, así que puedes dejar en él solo lo que cambies (por ejemplo `[idle] after = "5m"`, o la ruta absoluta de `llama-server`) y seguir recibiendo las actualizaciones del plugin para el resto. vLLM lee sus ajustes de `vllm serve` de `~/vllm/config.yaml`.
 
 ## Actualizar o eliminar
 

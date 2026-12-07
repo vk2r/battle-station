@@ -2,7 +2,6 @@
 
 var STRINGS = {
     "settings": "Configurações",
-    "config": "Configuração",
     "backTip": "Voltar (Backspace, Esc)",
     "popOut": "Destacar como janela flutuante",
     "dockTip": "Acoplar de volta à barra",

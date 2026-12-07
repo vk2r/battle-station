@@ -1,13 +1,6 @@
 #!/usr/bin/env bash
-# Open the user's runtime configuration in the default file manager. Each
-# runtime missing there gets a copy of the plugin's preconfigured file, ready
-# to edit; a file already there is never touched.
+# Open the user's runtime configuration in the default file manager, with the
+# preconfigured files prepare-runtimes.sh copies in.
 set -u
-defaults="$(dirname "$(readlink -f "$0")")/../app/runtimes"
-dir="${XDG_CONFIG_HOME:-$HOME/.config}/battlestation/runtimes"
-mkdir -p "$dir" || exit 1
-for file in "$defaults"/*.toml; do
-  [ -e "$file" ] || continue
-  cp -n "$file" "$dir/"
-done
+dir="$(bash "$(dirname "$(readlink -f "$0")")/prepare-runtimes.sh")" || exit 1
 exec xdg-open "$dir"

@@ -2,7 +2,6 @@
 
 var STRINGS = {
     "settings": "Instellingen",
-    "config": "Configuratie",
     "backTip": "Terug (Backspace, Esc)",
     "popOut": "Losmaken als zwevend venster",
     "dockTip": "Weer vastzetten aan de balk",

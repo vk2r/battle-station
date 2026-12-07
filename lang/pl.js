@@ -2,7 +2,6 @@
 
 var STRINGS = {
     "settings": "Ustawienia",
-    "config": "Konfiguracja",
     "backTip": "Wstecz (Backspace, Esc)",
     "popOut": "Odłącz jako pływające okno",
     "dockTip": "Zadokuj z powrotem na pasku",

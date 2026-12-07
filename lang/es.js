@@ -2,7 +2,6 @@
 
 var STRINGS = {
     "settings": "Ajustes",
-    "config": "Configuración",
     "backTip": "Atrás (Retroceso, Esc)",
     "popOut": "Desacoplar como ventana flotante",
     "dockTip": "Acoplar de nuevo a la barra",

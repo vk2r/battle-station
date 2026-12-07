@@ -326,52 +326,81 @@ Column {
         }
       }
       Item {
+        id: footerRow
         width: parent.width
-        height: Math.max(configButton.height, enableCheck.height, timeoutField.height)
+        // The buttons and the Enable/timeout group share a line when they fit; otherwise the buttons
+        // stay on top and the group drops to its own line, at the bottom right.
+        readonly property bool fits: buttonsRow.width + Style.space(10) + endRow.width <= width
+        height: fits ? Math.max(buttonsRow.height, endRow.height) : buttonsRow.height + Style.space(6) + endRow.height
 
-        // Opens the user's runtime configuration in the default file manager; scripts/open-config.sh
-        // copies in each preconfigured runtime file the user does not have yet.
-        Button {
-          id: configButton
-          anchors.left: parent.left
-          anchors.verticalCenter: parent.verticalCenter
-          text: host.t("config").toUpperCase()
-          iconText: "\udb81\udf70"  // folder-open
-          // Drawn like the card Detach: border and fill always on.
-          borderSpec: Border.controlSpec("hover-cursor", host.fg, Commons.Color.accent)
-          background: Style.hoverFillFor(host.fg, Commons.Color.accent)
-          foreground: host.fg
-          fontFamily: host.font
-          fontSize: Style.font.caption
-          horizontalPadding: Style.space(6)
-          verticalPadding: Style.space(2)
-          onClicked: {
-            host.close()
-            Quickshell.execDetached(["bash", host.hostWidget.scriptDir + "/open-config.sh"])
+        Row {
+          id: buttonsRow
+          spacing: Style.space(6)
+          y: footerRow.fits ? (footerRow.height - height) / 2 : 0
+
+          // Opens the user's runtime configuration in the default file manager; scripts/open-config.sh
+          // copies in each preconfigured runtime file the user does not have yet.
+          Button {
+            id: configButton
+            text: host.t("config").toUpperCase()
+            iconText: "\udb81\udf70"  // folder-open
+            // Drawn like the card Detach: border and fill always on.
+            borderSpec: Border.controlSpec("hover-cursor", host.fg, Commons.Color.accent)
+            background: Style.hoverFillFor(host.fg, Commons.Color.accent)
+            foreground: host.fg
+            fontFamily: host.font
+            fontSize: Style.font.caption
+            horizontalPadding: Style.space(6)
+            verticalPadding: Style.space(2)
+            onClicked: {
+              host.close()
+              Quickshell.execDetached(["bash", host.hostWidget.scriptDir + "/open-config.sh"])
+            }
+          }
+          // Opens Omarchy's default AI agent in a terminal, in the runtime configuration folder and told what
+          // the runtime files hold; scripts/ask-ai.sh copies in the preconfigured files first, like Config.
+          Button {
+            id: askAiButton
+            text: host.t("askAi").toUpperCase()
+            iconText: "\udb81\udea9"  // robot
+            borderSpec: Border.controlSpec("hover-cursor", host.fg, Commons.Color.accent)
+            background: Style.hoverFillFor(host.fg, Commons.Color.accent)
+            foreground: host.fg
+            fontFamily: host.font
+            fontSize: Style.font.caption
+            horizontalPadding: Style.space(6)
+            verticalPadding: Style.space(2)
+            onClicked: {
+              host.close()
+              Quickshell.execDetached(["bash", host.hostWidget.scriptDir + "/ask-ai.sh", host.lang])
+            }
           }
         }
-        SettingCheck {
-          id: enableCheck
-          anchors.right: timeoutField.left
-          anchors.rightMargin: Style.space(10)
-          anchors.verticalCenter: parent.verticalCenter
-          label: host.t("bpEnable").toUpperCase()
-          tint: host.okColor
-          checked: host.batteryProxy
-          onToggled: host.setBatteryProxy(!host.batteryProxy)
-        }
-        // The idle timeout, right of Enable: seconds a runtime stays without calls before its idle
-        // action runs (stopping or unloading the model, sleeping the GPU).
-        TimeoutField {
-          id: timeoutField
+        Row {
+          id: endRow
           anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          // Only with BatteryProxy on: the timeout is its own.
-          enabled: host.batteryProxy
-          seconds: host.batteryProxyIdle
-          onCommitted: function(seconds) { host.setBatteryProxyIdle(seconds) }
+          anchors.bottom: parent.bottom
+          spacing: Style.space(10)
+          SettingCheck {
+            id: enableCheck
+            y: (endRow.height - height) / 2
+            label: host.t("bpEnable").toUpperCase()
+            tint: host.okColor
+            checked: host.batteryProxy
+            onToggled: host.setBatteryProxy(!host.batteryProxy)
+          }
+          // The idle timeout, right of Enable: seconds a runtime stays without calls before its idle
+          // action runs (stopping or unloading the model, sleeping the GPU).
+          TimeoutField {
+            id: timeoutField
+            y: (endRow.height - height) / 2
+            // Only with BatteryProxy on: the timeout is its own.
+            enabled: host.batteryProxy
+            seconds: host.batteryProxyIdle
+            onCommitted: function(seconds) { host.setBatteryProxyIdle(seconds) }
+          }
         }
-      }
+        }
     }
   }
 

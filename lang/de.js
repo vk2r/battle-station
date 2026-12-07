@@ -2,7 +2,6 @@
 
 var STRINGS = {
     "settings": "Einstellungen",
-    "config": "Konfiguration",
     "backTip": "Zurück (Rücktaste, Esc)",
     "popOut": "Als schwebendes Fenster lösen",
     "dockTip": "Wieder an die Leiste andocken",

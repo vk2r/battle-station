@@ -3,6 +3,7 @@
 var STRINGS = {
     "settings": "Settings",
     "config": "Config",
+    "askAi": "Ask AI",
     "backTip": "Back (Backspace, Esc)",
     "popOut": "Pop out as floating window",
     "dockTip": "Dock back to the bar",

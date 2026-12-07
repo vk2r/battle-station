@@ -143,7 +143,7 @@ On a laptop with a dedicated GPU, just asking a runtime for its status every two
 - **In the panel** a runtime waiting behind BatteryProxy shows **⚡ Ready**; its tooltip says on which port BatteryProxy listens.
 - BatteryProxy runs apart from the widget's engine, so restarting the bar does not stop your runtimes. Turning it off in Settings stops it.
 
-**Configuration.** Each runtime has a preconfigured TOML file in the plugin (`app/runtimes/`): ports, the command that starts it, which requests wake it, the idle time and what to do when idle. **Config** in Settings copies them to `~/.config/battlestation/runtimes/` and opens that folder. Your file is laid over the plugin's key by key, so you can leave in it only what you change (for example `[idle] after = "5m"`, or the absolute path of `llama-server`) and still get the plugin's updates for the rest. vLLM reads its `vllm serve` settings from `~/vllm/config.yaml`.
+**Configuration.** Each runtime has a preconfigured TOML file in the plugin (`app/runtimes/`): ports, the command that starts it, which requests wake it, the idle time and what to do when idle. **Config** in Settings copies them to `~/.config/battlestation/runtimes/` and opens that folder; **Ask AI** opens your default Omarchy AI agent there, ready to help you edit them. Your file is laid over the plugin's key by key, so you can leave in it only what you change (for example `[idle] after = "5m"`, or the absolute path of `llama-server`) and still get the plugin's updates for the rest. vLLM reads its `vllm serve` settings from `~/vllm/config.yaml`.
 
 ## Update or remove
 
