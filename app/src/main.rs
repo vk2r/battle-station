@@ -9,6 +9,8 @@
 //! - Ollama: ollama serve / ollama runner
 //! - LM Studio: the lm-studio daemon and its bundled engines (~/.lmstudio)
 //! - vLLM: `vllm serve` / vllm.entrypoints and its VLLM::* engine processes
+//! - Seppia: `seppia serve` (one model per process)
+//! - Unsloth: Unsloth Studio (`unsloth studio` / `unsloth run`) and the llama-server it runs
 //!
 //! GPU metrics and per-process GPU memory come from all-smi, so the monitor
 //! shows which runtime actually holds VRAM on NVIDIA, AMD and Intel GPUs.
@@ -18,6 +20,7 @@
 mod gpu;
 mod http;
 mod hybrid;
+mod presets;
 mod procs;
 mod proxy;
 mod runtimes;
@@ -36,8 +39,14 @@ use hybrid::Saved;
 use procs::{clean, read, trusted};
 use runtimes::Runtimes;
 
-const RUNTIMES: [(&str, &str); 4] =
-    [("llamacpp", "Llama.cpp"), ("ollama", "Ollama"), ("lmstudio", "LM Studio"), ("vllm", "vLLM")];
+const RUNTIMES: [(&str, &str); 6] = [
+    ("llamacpp", "Llama.cpp"),
+    ("ollama", "Ollama"),
+    ("lmstudio", "LM Studio"),
+    ("vllm", "vLLM"),
+    ("seppia", "Seppia"),
+    ("unsloth", "Unsloth"),
+];
 const HALF_GIB: u64 = 512 << 20;
 // /proc reports CPU time in USER_HZ, which Linux fixes at 100 for user space.
 const CLOCK_TICKS: f64 = 100.0;
@@ -61,14 +70,31 @@ struct Engine {
     last_time: Option<Instant>,
 }
 
+/// What a starting engine does to BatteryProxy.
+#[derive(Debug, PartialEq)]
+enum ProxyAction {
+    Start,
+    Stop,
+    Leave,
+}
+
+/// A one-shot read (`--once`) never touches BatteryProxy; the widget's long run follows the setting.
+fn proxy_action(battery_proxy: bool, once: bool) -> ProxyAction {
+    match (once, battery_proxy) {
+        (true, _) => ProxyAction::Leave,
+        (false, true) => ProxyAction::Start,
+        (false, false) => ProxyAction::Stop,
+    }
+}
+
 impl Engine {
-    fn new(preferred_gpu: Option<String>, battery_proxy: bool, idle_secs: Option<u64>) -> Self {
+    fn new(preferred_gpu: Option<String>, battery_proxy: bool, idle_secs: Option<u64>, once: bool) -> Self {
         let proxy_idle = idle_secs.map(Duration::from_secs);
         // BatteryProxy outlives the engine: started while the setting is on, stopped when it is off.
-        if battery_proxy {
-            proxy::ensure_running(proxy_idle);
-        } else {
-            proxy::stop_running();
+        match proxy_action(battery_proxy, once) {
+            ProxyAction::Start => proxy::ensure_running(proxy_idle),
+            ProxyAction::Stop => proxy::stop_running(),
+            ProxyAction::Leave => {}
         }
         let proxy_ports = battery_proxy.then(|| hybrid::proxy_ports(&hybrid::config_dir(), &hybrid::user_dir()));
         let mut runtimes = Runtimes::new();
@@ -183,6 +209,12 @@ impl Engine {
         if let Some(vllm) = groups.get("vllm").filter(|_| self.proxy_ports.is_none()) {
             let port = runtimes::vllm_port(vllm);
             self.runtimes.ports.insert("vllm", port);
+        }
+        if let Some(seppia) = groups.get("seppia").filter(|_| self.proxy_ports.is_none()) {
+            self.runtimes.ports.insert("seppia", runtimes::seppia_port(seppia));
+        }
+        if let Some(unsloth) = groups.get("unsloth").filter(|_| self.proxy_ports.is_none()) {
+            self.runtimes.ports.insert("unsloth", runtimes::unsloth_port(unsloth));
         }
         let mut clients = if groups.is_empty() { HashMap::new() } else { procs::clients_by_port(&self.runtimes.ports) };
         for label in procs::tool_clients(groups.get("llamacpp").map_or(&[], Vec::as_slice)) {
@@ -379,7 +411,7 @@ fn main() {
     let interval = Duration::from_secs_f64(interval.max(0.2));
     // A panic inside a snapshot is reported as an error line, not on stderr.
     std::panic::set_hook(Box::new(|_| {}));
-    let mut engine = Engine::new(preferred_gpu, battery_proxy, idle_timeout);
+    let mut engine = Engine::new(preferred_gpu, battery_proxy, idle_timeout, once);
     let _ = catch_unwind(AssertUnwindSafe(|| engine.snapshot())); // prime CPU counters
     std::thread::sleep(if once { Duration::from_millis(500) } else { interval.min(Duration::from_secs(1)) });
     let stdout = std::io::stdout();
@@ -439,5 +471,22 @@ fn main() {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod proxy_action_tests {
+    use super::*;
+
+    #[test]
+    fn once_never_touches_battery_proxy() {
+        assert_eq!(proxy_action(false, true), ProxyAction::Leave);
+        assert_eq!(proxy_action(true, true), ProxyAction::Leave);
+    }
+
+    #[test]
+    fn the_widget_follows_the_setting() {
+        assert_eq!(proxy_action(true, false), ProxyAction::Start);
+        assert_eq!(proxy_action(false, false), ProxyAction::Stop);
     }
 }

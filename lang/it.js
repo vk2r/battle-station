@@ -42,6 +42,7 @@ var STRINGS = {
     "outGenerating": "in generazione {0} / {1} token ({2}%)",
     "outGeneratingOpen": "generando {0} token",
     "outLastReply": "ultima risposta {0} / {1} token ({2}%)",
+    "outLastReplyOpen": "ultima risposta {0} token",
     "tokSpeed": "{0} t/s",
     "free": "Libero",
     "spilled": "⚠ {0} GiB di memoria del modello non entrano nella VRAM e sono stati spostati nella RAM. La generazione è molto più lenta; scarica altri modelli o libera memoria GPU.",

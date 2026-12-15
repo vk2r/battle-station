@@ -8,7 +8,9 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use super::{Model, Runtimes, base_model, context_args, fetch_slots, prometheus, rows, run_output, text, total};
+use super::{
+    Metrics, Model, Runtimes, base_model, context_args, fetch_slots, prometheus, rows, run_output, text, total,
+};
 use crate::http;
 use crate::procs::{self, LLAMACPP_TOOLS, Proc, argv, clean, model_from_cmdline, trusted};
 
@@ -104,11 +106,16 @@ impl Runtimes {
         let path =
             if model.is_empty() { "/metrics".to_string() } else { format!("/metrics?model={}", http::quote(model)) };
         let metrics = prometheus(self.ports["llamacpp"], &path, "llamacpp:");
+        self.counters_speed(key, &metrics);
+    }
+
+    /// Speed from the counters of a llama-server's /metrics (`llamacpp_speed`; Unsloth's child is one too).
+    pub(super) fn counters_speed(&mut self, key: &str, metrics: &Metrics) {
         if metrics.is_empty() {
             return;
         }
-        let tokens = total(&metrics, "llamacpp:tokens_predicted_total");
-        let seconds = total(&metrics, "llamacpp:tokens_predicted_seconds_total");
+        let tokens = total(metrics, "llamacpp:tokens_predicted_total");
+        let seconds = total(metrics, "llamacpp:tokens_predicted_seconds_total");
         let state = self.speed.entry(key.to_string()).or_default();
         match state.counters {
             Some(previous) if tokens >= previous.0 => state.add(tokens - previous.0, seconds - previous.1),

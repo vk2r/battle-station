@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::presets::Presets;
 use crate::{http, hybrid, procs, units};
 
 const HEAD_LIMIT: usize = 64 << 10;
@@ -80,6 +81,8 @@ struct Config {
     upstream: u16,
     probe: String,
     command: Vec<String>,
+    /// `[engine] presets`: one model per section, picked by each call's "model" (Seppia).
+    presets: Option<PathBuf>,
     /// `[engine] required_args`, resolved: the plugin adds nothing else.
     args: Vec<String>,
     wake_methods: Vec<String>,
@@ -96,6 +99,10 @@ struct Config {
     lifecycle: Lifecycle,
     idle_after: Option<Duration>,
     idle_action: String,
+    /// `[engine] auto_switch` (Unsloth): turn on Studio's Model auto-switch once it is ready.
+    auto_switch: bool,
+    /// The top-level `api_key` of the runtime's toml (Unsloth's owner key); never logged.
+    api_key: Option<String>,
 }
 
 fn value<'a>(table: &'a toml::Table, key: &str) -> Option<&'a toml::Value> {
@@ -190,6 +197,7 @@ impl Config {
             upstream: port(table, "upstream.port")?,
             probe: text(table, "upstream.probe"),
             command: strings(table, "engine.command"),
+            presets: Some(text(table, "engine.presets")).filter(|path| !path.is_empty()).map(|path| expand(path).into()),
             args: hybrid::engine_args(&[], table).into_iter().map(expand).collect(),
             wake_methods: strings(table, "wake.methods"),
             wake_paths: strings(table, "wake.paths"),
@@ -203,6 +211,8 @@ impl Config {
             block_paths: strings(table, "block.paths"),
             lifecycle,
             idle_after,
+            auto_switch: value(table, "engine.auto_switch").and_then(toml::Value::as_bool).unwrap_or(false),
+            api_key: Some(text(table, "api_key")).filter(|key| !key.is_empty()),
             idle_action: Some(text(table, "idle.action"))
                 .filter(|action| !action.is_empty())
                 .unwrap_or("nothing".into()),
@@ -436,12 +446,21 @@ struct State {
     last_use: Instant,
     /// The idle action already ran since the last call.
     idled: bool,
+    /// The runtime had work (was up) at the last idle check or call; a runtime found up when it was
+    /// not starts its idle timer then, not at its last call (or at BatteryProxy's own start).
+    up_seen: bool,
     /// The runtime BatteryProxy started itself (`lifecycle.mode = "child"`).
     child: Option<Child>,
     /// Last answer to each `[quiet] remember` path, by path and query.
     remembered: HashMap<String, Vec<u8>>,
     /// The `remember` paths were fetched since the runtime last came up.
     primed: bool,
+    /// The preset the child runs (`[engine] presets`).
+    loaded: Option<String>,
+    /// Model calls being forwarded right now (a model switch waits for them).
+    active: u32,
+    /// Auto-switch: when it was last tried and whether Studio took it. Cleared when Studio stops.
+    switch: Option<(Instant, bool)>,
 }
 
 struct Runtime {
@@ -501,6 +520,7 @@ impl Runtime {
         let mut state = self.state();
         state.inflight += 1;
         state.idled = false;
+        state.up_seen = true;
         state.last_use = Instant::now();
     }
 
@@ -511,14 +531,80 @@ impl Runtime {
     }
 
     fn ensure_up(&self) -> Result<(), String> {
+        self.ensure_up_with(self.preset_for(b"").ok().flatten())
+    }
+
+    /// The presets file, read now (an edit applies to the next start); `None` without one.
+    fn presets(&self) -> Option<Presets> {
+        let path = self.config.presets.as_ref()?;
+        match std::fs::read_to_string(path) {
+            Ok(text) => Some(Presets::parse(&text)),
+            Err(error) => {
+                log(&self.config.id, &format!("presets {}: {error}", path.display()));
+                None
+            }
+        }
+    }
+
+    /// The preset a model call runs on, with its engine arguments: the section its "model"
+    /// names, or the file's `default =` when it names none. A call with no known model (and no
+    /// default) loads nothing: `Err` with the message for the client. `Ok(None)` without presets
+    /// (or in a mode where BatteryProxy does not start the runtime itself).
+    fn preset_for(&self, body: &[u8]) -> Result<Option<(String, Vec<String>)>, String> {
+        if self.config.lifecycle.mode != "child" {
+            return Ok(None);
+        }
+        let Some(presets) = self.presets() else { return Ok(None) };
+        let asked = serde_json::from_slice::<Value>(body).ok().and_then(|body| body["model"].as_str().map(String::from));
+        let found = match asked.as_deref().filter(|asked| !asked.trim().is_empty()) {
+            Some(asked) => presets.find(asked),
+            None => presets.default_name(),
+        };
+        let Some(name) = found.map(String::from) else {
+            let available = presets.names.join(", ");
+            return Err(match asked {
+                Some(asked) if !asked.trim().is_empty() => format!("model '{asked}' not found; available: {available}"),
+                _ => format!("no model given; available: {available}"),
+            });
+        };
+        match presets.args(&name) {
+            Some(args) => Ok(Some((name, args))),
+            None => Err(format!("preset '{name}' has no model = in {}", self.config.id)),
+        }
+    }
+
+    /// Start the runtime unless it is ready. With a preset, a child running another model
+    /// finishes the calls it is answering and is restarted with this one.
+    fn ensure_up_with(&self, preset: Option<(String, Vec<String>)>) -> Result<(), String> {
         let _start = self.starting.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((name, _)) = &preset {
+            let (running, loaded) = {
+                let state = self.state();
+                (state.child.is_some(), state.loaded.clone())
+            };
+            if running && loaded.as_deref() != Some(name.as_str()) {
+                log(&self.config.id, &format!("model {} -> {name}", loaded.unwrap_or_default()));
+                let deadline = Instant::now() + self.config.lifecycle.start_timeout;
+                while self.state().active > 0 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                self.stop();
+            }
+        }
         if self.ready() {
+            self.after_ready();
             return Ok(());
         }
         let lifecycle = &self.config.lifecycle;
         log(&self.config.id, &format!("starting ({})", lifecycle.mode));
         match lifecycle.mode.as_str() {
-            "child" => self.spawn()?,
+            "child" => {
+                // A child of ours that is not ready after its own start is broken: replace it.
+                if self.state().child.is_some() {
+                    self.stop();
+                }
+                self.spawn(preset)?
+            }
             "daemon" => {
                 for command in &lifecycle.start {
                     run(command, lifecycle.start_timeout);
@@ -536,6 +622,7 @@ impl Runtime {
         while Instant::now() < deadline {
             if self.ready() {
                 log(&self.config.id, "ready");
+                self.after_ready();
                 return Ok(());
             }
             if let Some(child) = self.state().child.as_mut()
@@ -548,14 +635,53 @@ impl Runtime {
         Err(format!("{} did not become ready in {} s", self.config.id, lifecycle.start_timeout.as_secs()))
     }
 
+    /// With the runtime ready and before the call is forwarded: Unsloth's Model auto-switch.
+    fn after_ready(&self) {
+        if self.config.id == "unsloth" && self.config.auto_switch {
+            self.enable_auto_switch(crate::runtimes::studio_key(self.config.api_key.as_deref()));
+        }
+    }
+
+    /// Ask Studio to turn on Model auto-switch with the owner `key`. It never blocks the start: with
+    /// no key, or when Studio refuses, one log line and the call goes on (Studio answers it as it
+    /// would without the setting). Done once per Studio run; a failure is tried again after 30 s.
+    fn enable_auto_switch(&self, key: Option<String>) {
+        let retry = Duration::from_secs(30);
+        match self.state().switch {
+            Some((_, true)) => return,
+            Some((at, false)) if at.elapsed() < retry => return,
+            _ => {}
+        }
+        let id = &self.config.id;
+        let done = match key {
+            Some(key) => {
+                let done = crate::runtimes::enable_auto_switch(self.config.upstream, &key);
+                log(id, if done { "model auto-switch on" } else { "model auto-switch: Studio did not take it" });
+                done
+            }
+            None => {
+                log(id, "model auto-switch off: no Studio API key (api_key in unsloth.toml or UNSLOTH_STUDIO_AUTH_TOKEN)");
+                false
+            }
+        };
+        self.state().switch = Some((Instant::now(), done));
+    }
+
     /// `[engine] command` plus `required_args`, in its own process group so stopping it takes
     /// its workers along; it dies with BatteryProxy.
-    fn spawn(&self) -> Result<(), String> {
+    fn spawn(&self, preset: Option<(String, Vec<String>)>) -> Result<(), String> {
         let Some((program, base)) = self.config.command.split_first() else {
             return Err(format!("{}: [engine] command is empty", self.config.id));
         };
+        let (loaded, args) = match preset {
+            Some((name, args)) => {
+                log(&self.config.id, &format!("model {name}"));
+                (Some(name), hybrid::apply_required(&args, self.config.args.clone()))
+            }
+            None => (None, self.config.args.clone()),
+        };
         let mut command = Command::new(program);
-        command.args(base).args(&self.config.args).stdin(Stdio::null()).process_group(0);
+        command.args(base).args(&args).stdin(Stdio::null()).process_group(0);
         // SAFETY: prctl is async-signal-safe and touches only the new process.
         unsafe {
             command.pre_exec(|| {
@@ -564,7 +690,9 @@ impl Runtime {
             });
         }
         let child = start(command).map_err(|error| format!("{program}: {error}"))?;
-        self.state().child = Some(child);
+        let mut state = self.state();
+        state.child = Some(child);
+        state.loaded = loaded;
         Ok(())
     }
 
@@ -573,6 +701,8 @@ impl Runtime {
         match lifecycle.mode.as_str() {
             "child" => {
                 let Some(mut child) = self.state().child.take() else { return };
+                self.state().loaded = None;
+                self.state().switch = None;
                 let group = -(child.id() as i32);
                 // SAFETY: plain kill(2) on the child's own process group.
                 unsafe { libc::kill(group, libc::SIGTERM) };
@@ -633,9 +763,11 @@ impl Runtime {
     fn check_idle(&self) {
         let Some(after) = idle_override().or(self.config.idle_after) else { return };
         let action = self.config.idle_action.as_str();
-        // Idled, yet the runtime is up again without a call through here (someone started it
-        // directly): count the idle time from now and stop it like any other idle runtime.
-        if action == "stop" && self.state().idled && self.state().inflight == 0 && self.has_work(action) {
+        // Idled, or never seen up, yet the runtime is up without a call through here (someone started
+        // it directly): count the idle time from now and stop it like any other idle runtime.
+        let has_work = self.has_work(action);
+        let was_up = std::mem::replace(&mut self.state().up_seen, has_work);
+        if action == "stop" && has_work && self.state().inflight == 0 && (self.state().idled || !was_up) {
             log(&self.config.id, "running without a call through BatteryProxy: idle timer restarted");
             let mut state = self.state();
             state.idled = false;
@@ -647,7 +779,7 @@ impl Runtime {
                 return;
             }
         }
-        if self.has_work(action) {
+        if has_work {
             log(&self.config.id, &format!("idle for {} s: {action}", after.as_secs()));
             self.release(action);
         }
@@ -713,6 +845,7 @@ impl Runtime {
             "idled": state.idled,
             "inflight": state.inflight,
             "started": state.child.is_some(),
+            "loaded": state.loaded.clone().filter(|_| state.child.is_some()),
         })
     }
 
@@ -734,6 +867,11 @@ impl Runtime {
             ("POST", "refresh") => {
                 // The panel's Refresh: wake the runtime, read its lists for real and, when it
                 // was asleep and nothing else is using it, put it back to sleep right away.
+                // Nothing to read (no `[quiet] remember`, e.g. Seppia, whose models are its
+                // presets): never woken, a model load just to stop it again helps nobody.
+                if self.config.remember.is_empty() {
+                    return respond(stream, 200, &json!({"refreshed": 0, "slept": false}));
+                }
                 let was_up = self.up();
                 self.begin();
                 match self.ensure_up() {
@@ -814,7 +952,9 @@ impl Runtime {
     /// in the background so the lists exist before a client asks for them while it sleeps.
     fn prime(self: &Arc<Self>) {
         if !self.ready() {
-            self.state().primed = false;
+            let mut state = self.state();
+            state.primed = false;
+            state.switch = None;
             return;
         }
         if std::mem::replace(&mut self.state().primed, true) {
@@ -838,6 +978,17 @@ impl Runtime {
         if let Some(name) = request.path.strip_prefix("/battlestation/") {
             return self.control(&mut stream, &request.method, name);
         }
+        // One model per process: the models are the presets, listed here whether it runs or not.
+        if request.method == "GET"
+            && matches!(request.path.as_str(), "/v1/models" | "/models")
+            && let Some(presets) = self.presets()
+        {
+            let loaded = {
+                let state = self.state();
+                state.loaded.clone().filter(|_| state.child.is_some())
+            };
+            return respond(&mut stream, 200, &presets.listing(&config.id, loaded.as_deref()));
+        }
         let result = match route(config, &request.method, &request.path, request.websocket, &request.body) {
             Route::Block => return error(&mut stream, 403, "blocked by BatteryProxy"),
             Route::Unload if !self.up() => return respond(&mut stream, 200, &json!({"status": "nothing loaded"})),
@@ -860,9 +1011,22 @@ impl Runtime {
             Route::NeedsEngine if !self.up() => return error(&mut stream, 503, "runtime asleep (BatteryProxy)"),
             Route::Unload | Route::Quiet | Route::NeedsEngine => forward(&mut stream, config.upstream, &request),
             Route::Wake => {
+                let preset = match self.preset_for(&request.body) {
+                    Ok(preset) => preset,
+                    Err(message) => {
+                        log(&config.id, &message);
+                        return error(&mut stream, 400, &message);
+                    }
+                };
                 self.begin();
-                let result = match self.ensure_up() {
-                    Ok(()) => forward(&mut stream, config.upstream, &request),
+                let result = match self.ensure_up_with(preset) {
+                    Ok(()) => {
+                        self.state().active += 1;
+                        let result = forward(&mut stream, config.upstream, &request);
+                        let mut state = self.state();
+                        state.active = state.active.saturating_sub(1);
+                        result
+                    }
                     Err(message) => {
                         log(&config.id, &message);
                         error(&mut stream, 503, &message);
@@ -1022,7 +1186,8 @@ extern "C" fn on_restore(_: libc::c_int) {
 /// unless the user's own file picked another mode. A unit taken before (BatteryProxy restarted) is
 /// kept; one whose runtime no longer qualifies goes back.
 fn adopt(id: &'static str, config: &mut Config, saved: &mut units::Units, path: &std::path::Path) {
-    if config.lifecycle.mode != "child" {
+    // With presets BatteryProxy picks the model, which a user service cannot do: never taken.
+    if config.lifecycle.mode != "child" || config.presets.is_some() {
         if let Some(taken) = saved.remove(id) {
             units::put_back(&taken);
             units::save(path, saved);
@@ -1097,9 +1262,13 @@ pub fn main() {
             inflight: 0,
             last_use: Instant::now(),
             idled: false,
+            up_seen: false,
             child: None,
             remembered: load_cache(&cache),
             primed: false,
+            loaded: None,
+            active: 0,
+            switch: None,
         };
         let runtime =
             Arc::new(Runtime { config, state: Mutex::new(state), starting: Mutex::new(()), cache: Some(cache) });
@@ -1165,6 +1334,25 @@ mod tests {
         assert_eq!(shipped("lmstudio").lifecycle.start.len(), 2);
         assert_eq!(shipped("ollama").synthesize["/api/ps"], json!({"models": []}));
         assert_eq!(shipped("vllm").remember, ["/version", "/v1/models"]);
+        let seppia = shipped("seppia");
+        assert_eq!((seppia.port, seppia.upstream), (9003, 8003));
+        assert!(seppia.presets.as_ref().is_some_and(|path| path.ends_with("seppia/seppia.ini") && path.is_absolute()));
+        assert_eq!(route(&seppia, "POST", "/v1/messages", false, b""), Route::Wake);
+        assert_eq!(route(&seppia, "GET", "/v1/stats", false, b""), Route::Quiet);
+        let unsloth = shipped("unsloth");
+        assert_eq!((unsloth.port, unsloth.upstream), (9004, 8888));
+        assert_eq!(unsloth.args, ["-H", "127.0.0.1", "-p", "8888", "--api-only", "--disable-tools"]);
+        assert!(unsloth.auto_switch && unsloth.api_key.is_none());
+        assert!(!shipped("llamacpp").auto_switch);
+        assert!(unsloth.remember.is_empty()); // BatteryProxy reads without a key and Studio answers 401
+        assert_eq!(unsloth.synthesize["/v1/models"], json!({"object": "list", "data": []}));
+        assert_eq!(route(&unsloth, "POST", "/v1/chat/completions", false, b""), Route::Wake);
+        assert_eq!(route(&unsloth, "POST", "/api/inference/load", false, b""), Route::Wake);
+        assert_eq!(route(&unsloth, "POST", "/api/inference/unload", false, b""), Route::Unload);
+        assert_eq!(route(&unsloth, "GET", "/api/liveness", false, b""), Route::Quiet);
+        assert_eq!(route(&unsloth, "GET", "/api/inference/status", false, b""), Route::Quiet);
+        assert_eq!(route(&unsloth, "GET", "/slots", false, b""), Route::Quiet);
+        assert_eq!(route(&unsloth, "POST", "/tokenize", false, b""), Route::NeedsEngine);
     }
 
     #[test]
@@ -1226,9 +1414,13 @@ mod tests {
             inflight: 0,
             last_use: Instant::now(),
             idled: true,
+            up_seen: false,
             child: None,
             remembered: HashMap::new(),
             primed: false,
+            loaded: None,
+            active: 0,
+            switch: None,
         };
         let runtime = Runtime { config, state: Mutex::new(state), starting: Mutex::new(()), cache: None };
         // Idled while down, then started outside: the timer restarts and it is not stopped yet.
@@ -1239,6 +1431,41 @@ mod tests {
         assert!(marker.exists() && runtime.state().idled);
         let _ = std::fs::remove_file(&marker);
     }
+    #[test]
+    fn a_runtime_found_up_gets_a_full_idle_time_even_with_an_old_last_use() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = shipped("llamacpp");
+        config.upstream = listener.local_addr().unwrap().port();
+        config.idle_after = Some(Duration::from_millis(300));
+        config.idle_action = "stop".into();
+        config.lifecycle.mode = "daemon".into();
+        let marker = std::env::temp_dir().join(format!("bp-idle-fresh-{}", std::process::id()));
+        config.lifecycle.stop = vec![vec!["touch".into(), marker.display().to_string()]];
+        // BatteryProxy started a while ago (`last_use` old) and was never idled: the runtime comes up
+        // outside now, so the idle time counts from here, not from BatteryProxy's start.
+        let state = State {
+            inflight: 0,
+            last_use: Instant::now() - Duration::from_secs(5),
+            idled: false,
+            up_seen: false,
+            child: None,
+            remembered: HashMap::new(),
+            primed: false,
+            loaded: None,
+            active: 0,
+            switch: None,
+        };
+        let runtime = Runtime { config, state: Mutex::new(state), starting: Mutex::new(()), cache: None };
+        runtime.check_idle();
+        assert!(!marker.exists() && !runtime.state().idled);
+        runtime.check_idle();
+        assert!(!marker.exists());
+        std::thread::sleep(Duration::from_millis(350));
+        runtime.check_idle();
+        assert!(marker.exists() && runtime.state().idled);
+        let _ = std::fs::remove_file(&marker);
+    }
+
     /// A runtime that answers every GET with `body`, on a free port.
     fn fake_upstream(body: &'static str) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1257,16 +1484,34 @@ mod tests {
         port
     }
 
+    /// A port nothing listens on, and that no other test can be handed. Dropping a bound
+    /// listener frees its number for any parallel `bind(0)`, which then answers for a runtime
+    /// that must stay asleep. A held client socket keeps its local port taken (std sets no
+    /// SO_REUSEADDR on it, so the kernel will not give that number to anyone else) while
+    /// connecting to the number is refused once the listener is gone.
+    fn dead_port() -> u16 {
+        static HELD: Mutex<Vec<TcpStream>> = Mutex::new(Vec::new());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let port = client.local_addr().unwrap().port();
+        HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(client);
+        port
+    }
+
     fn sleeping(id: &str, cache: Option<PathBuf>) -> Arc<Runtime> {
         let mut config = shipped(id);
-        config.upstream = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        config.upstream = dead_port();
         let state = State {
             inflight: 0,
             last_use: Instant::now(),
             idled: false,
+            up_seen: false,
             child: None,
             remembered: HashMap::new(),
             primed: false,
+            loaded: None,
+            active: 0,
+            switch: None,
         };
         Arc::new(Runtime { config, state: Mutex::new(state), starting: Mutex::new(()), cache })
     }
@@ -1402,6 +1647,101 @@ mod tests {
         assert!(runtime.state().idled);
         runtime.end();
         let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn seppia_lists_its_presets_and_picks_one_per_call() {
+        let dir = std::env::temp_dir().join(format!("bp-presets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("seppia.ini");
+        std::fs::write(&ini, "[qwen4]\nmodel = /m/q.gguf\ndrafter = mtp\n[inkling]\nmodel = /m/i.gguf\n").unwrap();
+        let mut runtime = sleeping("seppia", None);
+        Arc::get_mut(&mut runtime).unwrap().config.presets = Some(ini.clone());
+        assert_eq!(runtime.config.args, ["--port", "8003"]);
+        // listed while asleep, without waking it
+        let (status, body) = ask(&runtime, "/v1/models");
+        assert!(status.contains("200"), "{status}");
+        let list: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((list["data"][0]["id"].as_str(), list["data"][1]["id"].as_str()), (Some("qwen4"), Some("inkling")));
+        assert_eq!(runtime.state().inflight, 0);
+        // the call's model, else the default (first)
+        let (name, args) = runtime.preset_for(br#"{"model":"Inkling","messages":[]}"#).unwrap().unwrap();
+        assert_eq!((name.as_str(), args), ("inkling", vec!["/m/i.gguf".into(), "--model-id".into(), "inkling".to_string()]));
+        // no model, or an unknown one: nothing loads, the client gets the list
+        let unknown = runtime.preset_for(br#"{"model":"gpt-4"}"#).unwrap_err();
+        assert_eq!(unknown, "model 'gpt-4' not found; available: qwen4, inkling");
+        assert!(runtime.preset_for(b"{}").unwrap_err().starts_with("no model given"));
+        let (status, body) = post(&runtime, "/v1/chat/completions");
+        assert!(status.contains("400") && body.contains("no model given"), "{status} {body}");
+        assert!(runtime.state().child.is_none() && runtime.state().inflight == 0);
+        // with default = a call without a model uses it
+        std::fs::write(&ini, "default = inkling\n[qwen4]\nmodel = /m/q.gguf\n[inkling]\nmodel = /m/i.gguf\n").unwrap();
+        assert_eq!(runtime.preset_for(b"{}").unwrap().unwrap().0, "inkling");
+        assert_eq!(runtime.state().loaded, None);
+        // Refresh does not load a model just to list the presets
+        let (status, body) = post(&runtime, "/battlestation/refresh");
+        assert!(status.contains("200") && body == r#"{"refreshed":0,"slept":false}"#, "{status} {body}");
+        assert!(!runtime.up() && runtime.state().child.is_none() && runtime.state().inflight == 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Studio that keeps each request and answers every one with `status` and `body`.
+    fn recording_studio(status: &'static str, body: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0u8; 4096];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                log.lock().unwrap().push(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (port, seen)
+    }
+
+    #[test]
+    fn unsloth_auto_switch_is_asked_once_with_the_key_and_never_blocks() {
+        let key = "sk-unsloth-test-key";
+        // 2xx with enabled:true: asked once per Studio run, the second call does not ask again
+        let (port, seen) = recording_studio("200 OK", r#"{"enabled":true}"#);
+        let mut runtime = sleeping("unsloth", None);
+        Arc::get_mut(&mut runtime).unwrap().config.upstream = port;
+        runtime.enable_auto_switch(Some(key.into()));
+        runtime.enable_auto_switch(Some(key.into()));
+        {
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].starts_with("PUT /api/settings/openai-auto-switch "), "{}", requests[0]);
+            assert!(requests[0].contains(&format!("Authorization: Bearer {key}")));
+            assert!(requests[0].ends_with(r#"{"enabled":true}"#));
+        }
+        assert!(matches!(runtime.state().switch, Some((_, true))));
+        // Studio stopped: the next start asks again
+        runtime.state().switch = None;
+        runtime.enable_auto_switch(Some(key.into()));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // no key: Studio is not asked, and the call goes on
+        let (port, seen) = recording_studio("200 OK", r#"{"enabled":true}"#);
+        let mut runtime = sleeping("unsloth", None);
+        Arc::get_mut(&mut runtime).unwrap().config.upstream = port;
+        runtime.enable_auto_switch(None);
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(matches!(runtime.state().switch, Some((_, false))));
+        // a refusal: logged, no panic, not retried within the 30 s
+        let (port, seen) = recording_studio("403 Forbidden", r#"{"detail":"owner only"}"#);
+        let mut runtime = sleeping("unsloth", None);
+        Arc::get_mut(&mut runtime).unwrap().config.upstream = port;
+        runtime.enable_auto_switch(Some(key.into()));
+        runtime.enable_auto_switch(Some(key.into()));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(matches!(runtime.state().switch, Some((_, false))));
     }
 
     #[test]

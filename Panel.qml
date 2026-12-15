@@ -48,8 +48,11 @@ Panel {
 
   function gib(bytes) { return (Number(bytes || 0) / 1073741824).toFixed(1) }
   function pct(value) { return value === null || value === undefined ? "—" : Math.round(value) + "%" }
+  // A million tokens and up (Seppia's 1M context): "1.05M", without trailing zeros.
+  function millions(value) { return Number((value / 1000000).toFixed(2)) + "M" }
   function ctx(value) {
     if (!value) return ""
+    if (value >= 1000000) return t("ctx", [millions(value)])
     return t("ctx", [value >= 1024 ? Math.round(value / 1024) + "k" : value])
   }
   // Same green / yellow / orange / red levels as the bar chip.
@@ -58,6 +61,7 @@ Panel {
   }
   function tokens(value) {
     value = Number(value || 0)
+    if (value >= 1000000) return millions(value)
     return value >= 1000 ? (value / 1000).toFixed(value >= 10000 ? 0 : 1) + "k" : String(value)
   }
   function mib(bytes) {

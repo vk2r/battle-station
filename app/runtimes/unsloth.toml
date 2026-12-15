@@ -1,0 +1,111 @@
+# Unsloth Studio (unsloth studio): its own FastAPI server, which runs Llama.cpp's
+# llama-server as a child. Started on the first model call, stopped when idle (a stop
+# takes the whole tree, including the embeddings server Studio may have started).
+#
+# `unsloth studio` starts with no model. With `auto_switch = true` (below) BatteryProxy turns on
+# Studio's Model auto-switch each time it starts Studio, so a /v1 request that names a downloaded
+# model loads it, and replaces the previous one, like the Llama.cpp router. The model must be in
+# Studio's catalog (Hugging Face cache, its ./models folder, or a folder registered with it); the
+# id is the one /v1/models lists: a Hugging Face repo id, or folder/file for a registered folder.
+# A path outside the catalog gives 404 "not downloaded". To use GGUF files you already have (for
+# example the ones of your Llama.cpp router), register their folder once, from Studio's UI or with
+# POST /api/models/scan-folders {"path": "...", "recursive": true} and the owner key; then ask for
+# folder/file, as /v1/models shows. If a folder mixes several *.mmproj.gguf files, Studio may pick
+# one that does not belong to the model (it happened to Gemma 4 12B with inkling-2-mini.mmproj) and
+# the load fails with 500. An unknown name goes to the model already loaded (404 when none is).
+# Nothing is downloaded.
+# Turning it on needs Studio's owner key (next paragraph); without it Studio still starts, with no
+# dynamic loading, and the proxy log says so. Keyless access does not load or switch models.
+# For one fixed model, as with Llama.cpp, put this in your own unsloth.toml:
+#   [engine]
+#   command = ["unsloth", "run", "--model", "<path to the .gguf or repo>"]
+# required_args still adds the host, port and flags below.
+#
+# Studio asks for `Authorization: Bearer sk-unsloth-...` on nearly every route; BatteryProxy
+# forwards the client's header. The auto-switch and the panel read the owner key from
+# UNSLOTH_STUDIO_AUTH_TOKEN, an `api_key` in your own unsloth.toml, or the key `unsloth run`
+# caches in $UNSLOTH_STUDIO_HOME/auth (default ~/.unsloth/studio), in that order (create one in
+# Studio's Settings > API). Without one the panel shows the process, not the model.
+
+id = "unsloth"
+label = "Unsloth"
+
+[proxy]
+# BatteryProxy, when it is on in Settings.
+host = "127.0.0.1"
+port = 9004
+
+[upstream]
+# Where unsloth studio listens (its official port): required_args passes this port,
+# replacing the user's.
+host = "127.0.0.1"
+port = 8888
+# Public and cheap, no key needed. It does not say whether a model is loaded.
+probe = "/api/liveness"
+
+[engine]
+command = ["unsloth", "studio"]               # or the absolute path to the binary
+# --api-only: no web UI (drop it to open the UI through BatteryProxy).
+# --disable-tools: no server-side code execution.
+# On Studio's start, PUT /api/settings/openai-auto-switch {"enabled": true} (idempotent; Studio
+# keeps it). false leaves Studio's own setting untouched.
+auto_switch = true
+required_args = ["-H", "127.0.0.1", "-p", "{upstream.port}", "--api-only", "--disable-tools"]
+
+[wake]
+# Requests that start Unsloth Studio.
+methods = ["POST", "WS"]
+paths = [
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/responses",
+    "/v1/messages",
+    "/v1/chat/count_tokens",
+    "/v1/messages/count_tokens",
+    "/v1/embeddings",
+    "/api/inference/load",
+    "/models/load",
+]
+unknown = "wake"
+# Nothing to unload while it sleeps.
+unload_paths = ["/api/inference/unload", "/models/unload"]
+
+[quiet]
+# Answered without starting Unsloth Studio. /slots and /metrics answer 503 while no model is loaded.
+paths = [
+    "/api/liveness",
+    "/api/health",
+    "/api/inference/status",
+    "/v1/models",
+    "/models",
+    "/v1/props",
+    "/props",
+    "/version",
+    "/slots",
+    "/metrics",
+]
+max_latency_ms = 500
+needs_engine = ["/tokenize", "/detokenize", "/v1/models/{model}"]
+# No `remember`: BatteryProxy reads these without a key and Studio answers 401.
+
+[quiet.synthesize]
+"/api/liveness" = { status = "alive", service = "Unsloth UI Backend" }
+"/api/health" = { status = "healthy" }
+"/v1/models" = { object = "list", data = [] }
+"/models" = { object = "list", data = [] }
+"/v1/props" = { endpoint_props = false, endpoint_slots = false, endpoint_metrics = false }
+
+[lifecycle]
+mode = "child"                                             # child | systemd-user | external
+unit = ""                                                  # only with systemd-user
+process_group = true
+start_timeout_ms = 120000
+stop_timeout_ms = 20000
+on_proxy_exit = "stop"
+verify = ["process_gone", "port_closed", "runtime_status"]
+on_verify_fail = "warn"
+
+[idle]
+after = "90s"
+action = "stop"       # stop | nothing
+count_inflight = true

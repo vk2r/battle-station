@@ -146,12 +146,17 @@ impl Speed {
 
 /// Prometheus samples from a metrics endpoint as {name: [(labels, value)]}.
 fn prometheus(port: u16, path: &str, prefix: &str) -> Metrics {
+    prometheus_with(port, path, prefix, None)
+}
+
+/// Like `prometheus`, sending `Authorization: Bearer <token>` when a token is given.
+fn prometheus_with(port: u16, path: &str, prefix: &str, bearer: Option<&str>) -> Metrics {
     static LABEL: OnceLock<Regex> = OnceLock::new();
     static SAMPLE: OnceLock<Regex> = OnceLock::new();
     let label = LABEL.get_or_init(|| Regex::new(r#"(\w+)="([^"]*)""#).unwrap());
     let sample = SAMPLE.get_or_init(|| Regex::new(r"^([A-Za-z0-9_:]+)(\{[^}]*\})?\s+(\S+)").unwrap());
     let mut samples: Metrics = HashMap::new();
-    let Some(body) = http::get(port, path) else { return samples };
+    let Some(body) = http::get_with(port, path, bearer) else { return samples };
     for line in String::from_utf8_lossy(&body).lines() {
         if !line.starts_with(prefix) {
             continue; // comments and other exporters' metrics
@@ -238,13 +243,22 @@ pub struct Runtimes {
     shown: HashMap<(String, String), Vec<String>>,
     /// Last `lms ps --json` rows and when they were read.
     lms: Option<(f64, Vec<Value>)>,
+    /// The Unsloth Studio API key found last, with when it was looked for (`unsloth_key`).
+    unsloth_key: Option<(f64, Option<String>)>,
     installed_tick: u64,
     installed: HashMap<&'static str, bool>,
 }
 
 impl Runtimes {
     pub fn new() -> Self {
-        let ports = BTreeMap::from([("llamacpp", 8080), ("ollama", 11434), ("lmstudio", 1234), ("vllm", 8000)]);
+        let ports = BTreeMap::from([
+            ("llamacpp", 8080),
+            ("ollama", 11434),
+            ("lmstudio", 1234),
+            ("vllm", 8000),
+            ("seppia", 8003),
+            ("unsloth", 8888),
+        ]);
         Runtimes {
             ports,
             start: Instant::now(),
@@ -257,6 +271,7 @@ impl Runtimes {
             answered: HashMap::new(),
             shown: HashMap::new(),
             lms: None,
+            unsloth_key: None,
             installed_tick: 0,
             installed: HashMap::new(),
         }
@@ -275,6 +290,8 @@ impl Runtimes {
             "llamacpp" => self.llamacpp_models(processes),
             "ollama" => self.ollama_models(processes),
             "vllm" => self.vllm_models(),
+            "seppia" => self.seppia_models(),
+            "unsloth" => self.unsloth_models(processes),
             _ => self.lmstudio_models(processes),
         };
         models.into_iter().map(Value::Object).collect()
@@ -476,11 +493,13 @@ impl Runtimes {
             "/etc/systemd/system",
             "/usr/lib/systemd/system",
         ];
-        const HINTS: [InstallHint; 4] = [
+        const HINTS: [InstallHint; 6] = [
             ("llamacpp", &["llama-server"], &["llama-server.service"], &[]),
             ("ollama", &["ollama"], &["ollama.service"], &[]),
             ("lmstudio", &["lms", "lm-studio"], &[], &["~/.lmstudio"]),
             ("vllm", &["vllm"], &["vllm.service"], &[]),
+            ("seppia", &["seppia"], &["seppia.service"], &[]),
+            ("unsloth", &["unsloth"], &["unsloth-studio.service"], &["~/.unsloth/studio"]),
         ];
         let home = std::env::var("HOME").unwrap_or_default();
         let expand = |path: &str| path.replacen('~', &home, 1);
@@ -592,8 +611,12 @@ fn context_args(args: &[String]) -> (Option<f64>, Option<bool>) {
 mod llama;
 mod lmstudio;
 mod ollama;
+mod seppia;
+mod unsloth;
 mod vllm;
 
+pub use seppia::seppia_port;
+pub use unsloth::{enable_auto_switch, studio_key, unsloth_port};
 pub use vllm::vllm_port;
 
 #[cfg(test)]

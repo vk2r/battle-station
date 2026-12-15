@@ -42,6 +42,7 @@ var STRINGS = {
     "outGenerating": "genereert {0} / {1} tokens ({2}%)",
     "outGeneratingOpen": "genereert {0} tokens",
     "outLastReply": "laatste antwoord {0} / {1} tokens ({2}%)",
+    "outLastReplyOpen": "laatste antwoord {0} tokens",
     "tokSpeed": "{0} t/s",
     "free": "Vrij",
     "spilled": "⚠ {0} GiB modelgeheugen past niet in het VRAM en is naar het werkgeheugen verplaatst. Genereren is veel trager; ontlaad andere modellen of maak GPU-geheugen vrij.",

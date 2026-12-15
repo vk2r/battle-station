@@ -5,12 +5,14 @@
 #   llama.cpp router  POST /models/unload for every loaded model
 #   Ollama            keep_alive 0 for every model in memory
 #   LM Studio         lms unload --all (its daemon keeps running)
-# A llama-server without the router, and vLLM, cannot unload a model: the user
+# A llama-server without the router, vLLM and Seppia cannot unload a model: the user
 # systemd unit that owns the process is stopped instead (whatever its name),
-# which ends its workers (KillMode=control-group). Nothing outside the user's
-# own units is touched, and nothing runs as root.
+# which ends its workers (KillMode=control-group). Unsloth's inference servers (`unsloth studio`, `unsloth run`; never training or other
+# subcommands) are stopped whole (their unit, unless it also runs another subcommand, or SIGTERM to the process of ours, which ends its llama-server children, the
+# embeddings one too: unloading the chat model leaves that one on the GPU). Nothing
+# outside the user's own units and processes is touched, and nothing runs as root.
 #
-# With an engine id (llamacpp, ollama, lmstudio, vllm) only that engine is
+# With an engine id (llamacpp, ollama, lmstudio, vllm, seppia, unsloth) only that engine is
 # freed; without one, all of them.
 #
 # With BatteryProxy on, it goes first: it frees what it started (and notes
@@ -31,6 +33,26 @@ api() { curl -fsS --max-time 5 "$@"; }
 # The user systemd unit a process belongs to, e.g. llama-router.service.
 user_unit() {
   sed -n 's#^0::/user.slice/user-[0-9]*\.slice/user@[0-9]*\.service/\(.*/\)\{0,1\}\([^/]*\.service\)$#\2#p' "/proc/$1/cgroup" 2>/dev/null
+}
+
+# A llama-server (pid) that Unsloth Studio runs: its own executable sits in an Unsloth folder.
+# (A model path with "unsloth" in it does not make a plain llama-server one.)
+unsloth_child() {
+  tr '\0' '\n' <"/proc/$1/cmdline" 2>/dev/null | head -n 1 | grep -qi unsloth
+}
+
+# An `unsloth` process (pid) that serves inference: the subcommand after the executable
+# (python, -m and the script path skipped) is `studio` or `run`.
+unsloth_server() {
+  local arg seen=0
+  while IFS= read -r arg; do
+    if ((seen)); then
+      [[ $arg == studio || $arg == run ]]
+      return
+    fi
+    [[ ${arg##*/} == unsloth ]] && seen=1
+  done < <(tr '\0' '\n' <"/proc/$1/cmdline" 2>/dev/null)
+  return 1
 }
 
 stop_units_of() {
@@ -57,6 +79,7 @@ if want llamacpp && pids=$(pgrep -u "$UID" -x llama-server); then
     # Not a router: LM Studio's and Ollama's engines share the name, leave them alone.
     for pid in $pids; do
       grep -qE 'ollama|lm-studio|\.lmstudio' "/proc/$pid/cmdline" 2>/dev/null && continue
+      unsloth_child "$pid" && continue
       stop_units_of "$pid" && freed=1
     done
   fi
@@ -74,6 +97,46 @@ fi
 # vLLM keeps its model for the life of the server.
 if want vllm && pids=$(pgrep -u "$UID" -f 'vllm(\s+serve|\.entrypoints)'); then
   stop_units_of $pids && freed=1
+fi
+
+# Seppia holds one model for the life of the process: its user unit is stopped.
+if want seppia && pids=$(pgrep -u "$UID" -x seppia); then
+  stop_units_of $pids && freed=1
+fi
+
+# Unsloth Studio holds its llama-server children (chat model, and an embeddings server
+# that outlives an unload) for the life of the process: stop it whole, its unit or else
+# the process of ours; Studio ends its children on SIGTERM. Only inference servers
+# (`unsloth studio`, `unsloth run`) are freed; training and other subcommands are left
+# alone, and so is a unit that also runs one of them.
+# (Matched by command line: a console script's process name is that of its interpreter.)
+if want unsloth && pids=$(pgrep -u "$UID" -f '(^|[ /])unsloth( |$)'); then
+  busy_units=" "
+  for pid in $pids; do
+    unsloth_server "$pid" && continue
+    unit="$(user_unit "$pid")"
+    [[ -n $unit ]] && busy_units+="$unit "
+  done
+  for pid in $pids; do
+    unsloth_server "$pid" || continue
+    unit="$(user_unit "$pid")"
+    if [[ -z $unit ]]; then
+      kill -TERM "$pid" 2>/dev/null && freed=1
+    elif [[ $busy_units != *" $unit "* ]]; then
+      stop_units_of "$pid" && freed=1
+    fi
+  done
+fi
+# Children left behind with no Studio (its llama-server by its Unsloth path, never a plain one).
+if want unsloth; then
+  for pid in $(pgrep -u "$UID" -x llama-server); do
+    unsloth_child "$pid" || continue
+    if [[ -n $(user_unit "$pid") ]]; then
+      stop_units_of "$pid" && freed=1
+    else
+      kill -TERM "$pid" 2>/dev/null && freed=1
+    fi
+  done
 fi
 
 # LM Studio: unload all models, keep the daemon.

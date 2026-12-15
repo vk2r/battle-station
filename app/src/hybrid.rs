@@ -183,6 +183,11 @@ pub fn engine_args(user: &[String], config: &toml::Table) -> Vec<String> {
         .and_then(toml::Value::as_array)
         .map(|items| items.iter().filter_map(toml::Value::as_str).map(|item| resolve(item, config)).collect::<Vec<_>>())
         .unwrap_or_default();
+    apply_required(user, required)
+}
+
+/// `engine_args` with `required_args` already resolved (BatteryProxy lays them on a preset's args).
+pub fn apply_required(user: &[String], required: Vec<String>) -> Vec<String> {
     let name = |arg: &str| arg.split_once('=').map_or(arg, |(name, _)| name).to_string();
     let mut args = user.to_vec();
     let mut required = required.into_iter().peekable();

@@ -42,6 +42,7 @@ var STRINGS = {
     "outGenerating": "génère {0} / {1} jetons ({2}%)",
     "outGeneratingOpen": "génération de {0} jetons",
     "outLastReply": "dernière réponse {0} / {1} jetons ({2}%)",
+    "outLastReplyOpen": "dernière réponse {0} jetons",
     "tokSpeed": "{0} t/s",
     "free": "Libre",
     "spilled": "⚠ {0} Gio de mémoire de modèle ne tiennent pas dans la VRAM et ont été déplacés en RAM. La génération est bien plus lente ; déchargez d’autres modèles ou libérez la mémoire GPU.",

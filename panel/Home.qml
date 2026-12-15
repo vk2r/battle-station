@@ -685,8 +685,9 @@ Column {
               // Tokens generated for the reply in progress (or the last one)
               // and the most it may produce (n_predict), from llama.cpp's slots.
               Item {
-                // Without a limit (vLLM does not know it until the reply ends) only while generating.
-                visible: (modelBlock.modelData.output_limit || 0) > 0 || (modelBlock.modelData.generating === true && modelBlock.modelData.output_used !== undefined)
+                // Without a limit (vLLM does not know it until the reply ends) only while generating,
+                // or with the last reply's tokens and speed (Seppia reports a reply once it ends).
+                visible: (modelBlock.modelData.output_limit || 0) > 0 || (modelBlock.modelData.output_used !== undefined && (modelBlock.modelData.generating === true || speed >= 1))
                 width: parent.width
                 height: visible ? Math.max(outputLabel.height, outputValue.height) + Style.space(16) : 0
                 readonly property bool limited: (modelBlock.modelData.output_limit || 0) > 0
@@ -708,7 +709,7 @@ Column {
                   text: (parent.limited
                     ? host.t(modelBlock.modelData.generating ? "outGenerating" : "outLastReply",
                         [host.tokens(modelBlock.modelData.output_used), host.tokens(modelBlock.modelData.output_limit), Math.round(parent.fraction * 100)])
-                    : host.t("outGeneratingOpen", [host.tokens(modelBlock.modelData.output_used)]))
+                    : host.t(modelBlock.modelData.generating ? "outGeneratingOpen" : "outLastReplyOpen", [host.tokens(modelBlock.modelData.output_used)]))
                     + (Math.round(parent.speed) >= 1 ? " · " + host.t("tokSpeed", [Math.round(parent.speed)]) : "")
                   color: parent.fraction >= 0.9 ? host.levelColor(parent.fraction) : host.fg
                   font.family: host.font

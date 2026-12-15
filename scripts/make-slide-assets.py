@@ -52,7 +52,7 @@ FEATURES = [
 ]
 LABELS = [("compatible-with", "Compatible with:"), ("works-with", "Works with:")]
 # (slug, name): the runtimes the engine reads (README, app/src)
-RUNTIMES = [("llamacpp", "Llama.cpp"), ("ollama", "Ollama"), ("lmstudio", "LM Studio"), ("vllm", "vLLM")]
+RUNTIMES = [("llamacpp", "Llama.cpp"), ("ollama", "Ollama"), ("lmstudio", "LM Studio"), ("vllm", "vLLM"), ("unsloth", "Unsloth")]
 BRANDS = [("nvidia", "NVIDIA", "#76b900"), ("amd", "AMD", "#ed1c24"), ("intel", "Intel", "#0071c5")]
 
 WHITE, TEXT, YELLOW, LABEL = "#f4edf4", "#efe6ef", "#d4a600", "#bfb4c2"

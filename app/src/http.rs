@@ -123,6 +123,12 @@ pub fn post_json(port: u16, path: &str, body: &Value) -> Option<Value> {
     serde_json::from_slice(&request("POST", port, path, None, Some(&body.to_string()))?).ok()
 }
 
+/// JSON reply of a local request with a method, an optional Bearer token and a JSON body (same
+/// limits as `get`; `None` when the answer is not 2xx).
+pub fn send_json_with(port: u16, method: &str, path: &str, bearer: Option<&str>, body: &Value) -> Option<Value> {
+    serde_json::from_slice(&request(method, port, path, bearer, Some(&body.to_string()))?).ok()
+}
+
 /// Status of a local POST with no body, waiting up to `wait` for the answer (BatteryProxy's
 /// Refresh, which may have to start a runtime first).
 pub fn post_wait(port: u16, path: &str, wait: Duration) -> Option<Vec<u8>> {
