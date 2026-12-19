@@ -3,6 +3,8 @@
 # each runtime's own API where it has one, so its service keeps running and
 # loads them again on the next request:
 #   llama.cpp router  POST /models/unload for every loaded model
+#   Basalt            POST /models/unload for every loaded model
+#   Strata            POST /models/unload for every loaded model
 #   Ollama            keep_alive 0 for every model in memory
 #   LM Studio         lms unload --all (its daemon keeps running)
 # A llama-server without the router, vLLM and Seppia cannot unload a model: the user
@@ -12,8 +14,8 @@
 # embeddings one too: unloading the chat model leaves that one on the GPU). Nothing
 # outside the user's own units and processes is touched, and nothing runs as root.
 #
-# With an engine id (llamacpp, ollama, lmstudio, vllm, seppia, unsloth) only that engine is
-# freed; without one, all of them.
+# With an engine id (llamacpp, ollama, lmstudio, vllm, seppia, unsloth, basalt, strata) only
+# that engine is freed; without one, all of them.
 #
 # With BatteryProxy on, it goes first: it frees what it started (and notes
 # that the runtime was freed on purpose); the engines it names are left alone.
@@ -83,6 +85,54 @@ if want llamacpp && pids=$(pgrep -u "$UID" -x llama-server); then
       stop_units_of "$pid" && freed=1
     done
   fi
+fi
+
+# Basalt (basalt-inference.service): unload every loaded model; the server keeps running
+# and loads a model again on the next request.
+if want basalt && { pgrep -u "$UID" -f -- '-m serve\.server' >/dev/null || pgrep -u "$UID" -x basalt >/dev/null; }; then
+  basalt_port=$(jq -r '.server.port // 8080' "$HOME/.config/basalt/basalt_config.json" 2>/dev/null)
+  [[ $basalt_port =~ ^[0-9]+$ ]] || basalt_port=8080
+  listing=$(api "http://127.0.0.1:$basalt_port/models" 2>/dev/null)
+  if jq -e '.data[0].owned_by == "basalt"' >/dev/null 2>&1 <<<"$listing"; then
+    models=$(jq -r '.data[] | select(.status.value == "loaded") | .id' <<<"$listing")
+    while IFS= read -r model; do
+      [[ -n $model ]] || continue
+      api -X POST -H 'Content-Type: application/json' \
+        -d "$(jq -cn --arg model "$model" '{model: $model}')" \
+        "http://127.0.0.1:$basalt_port/models/unload" >/dev/null && freed=1
+    done <<<"$models"
+  fi
+fi
+
+# Strata (managed runtime or serve.server): Basalt is a fork of Strata and speaks the same
+# API, so unload through /models/unload and leave the runtime up. Only serve.server /
+# strata_control processes are looked at; /usr/bin/strata is an unrelated GTK file manager.
+if want strata && pids=$(pgrep -u "$UID" -f 'serve[./]server|strata_control\.runtime'); then
+  strata_ports="8080"
+  for pid in $pids; do
+    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+    case $cmd in *basalt*) continue ;; esac
+    if [[ $cmd =~ --port[=\ ]([0-9]+) ]]; then
+      strata_ports="${BASH_REMATCH[1]} $strata_ports"
+    elif [[ $cmd =~ --config[=\ ]([^ ]+) ]]; then
+      port=$(jq -r '.server.port // .port // .profile.port // empty' "${BASH_REMATCH[1]}" 2>/dev/null)
+      [[ $port =~ ^[0-9]+$ ]] && strata_ports="$port $strata_ports"
+    fi
+  done
+  for strata_port in $strata_ports; do
+    health=$(api "http://127.0.0.1:$strata_port/health" 2>/dev/null)
+    listing=$(api "http://127.0.0.1:$strata_port/models" 2>/dev/null)
+    jq -e '.data[0].status.value != null' >/dev/null 2>&1 <<<"$listing" || continue
+    jq -e '.service == "basalt"' >/dev/null 2>&1 <<<"$health" && continue
+    models=$(jq -r '.data[] | select(.status.value == "loaded") | .id' <<<"$listing")
+    while IFS= read -r model; do
+      [[ -n $model ]] || continue
+      api -X POST -H 'Content-Type: application/json' \
+        -d "$(jq -cn --arg model "$model" '{model: $model}')" \
+        "http://127.0.0.1:$strata_port/models/unload" >/dev/null && freed=1
+    done <<<"$models"
+    break
+  done
 fi
 
 # Ollama (user or system service alike): drop every resident model right away.

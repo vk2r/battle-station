@@ -258,6 +258,8 @@ impl Runtimes {
             ("vllm", 8000),
             ("seppia", 8003),
             ("unsloth", 8888),
+            ("basalt", 8080),
+            ("strata", 8080),
         ]);
         Runtimes {
             ports,
@@ -292,6 +294,8 @@ impl Runtimes {
             "vllm" => self.vllm_models(),
             "seppia" => self.seppia_models(),
             "unsloth" => self.unsloth_models(processes),
+            "basalt" => self.serve_models("basalt"),
+            "strata" => self.serve_models("strata"),
             _ => self.lmstudio_models(processes),
         };
         models.into_iter().map(Value::Object).collect()
@@ -493,13 +497,24 @@ impl Runtimes {
             "/etc/systemd/system",
             "/usr/lib/systemd/system",
         ];
-        const HINTS: [InstallHint; 6] = [
+        const HINTS: [InstallHint; 8] = [
             ("llamacpp", &["llama-server"], &["llama-server.service"], &[]),
             ("ollama", &["ollama"], &["ollama.service"], &[]),
             ("lmstudio", &["lms", "lm-studio"], &[], &["~/.lmstudio"]),
             ("vllm", &["vllm"], &["vllm.service"], &[]),
             ("seppia", &["seppia"], &["seppia.service"], &[]),
             ("unsloth", &["unsloth"], &["unsloth-studio.service"], &["~/.unsloth/studio"]),
+            ("basalt", &["basalt"], &["basalt-inference.service", "basalt.service"], &["~/.config/basalt"]),
+            // `strata` is NOT looked up on PATH: /usr/bin/strata is an unrelated GTK file
+            // manager, and ~/.config/strata or ~/.local/state/strata may be its folders too.
+            // The Strata Terminal installs its CLI at ~/.local/bin/strata and its files under
+            // ~/.local/share/strata, with live runtime records in ~/.local/state/strata/runtime.
+            (
+                "strata",
+                &[],
+                &["strata.service"],
+                &["~/.local/share/strata", "~/.local/bin/strata", "~/.local/state/strata/runtime"],
+            ),
         ];
         let home = std::env::var("HOME").unwrap_or_default();
         let expand = |path: &str| path.replacen('~', &home, 1);
@@ -612,9 +627,11 @@ mod llama;
 mod lmstudio;
 mod ollama;
 mod seppia;
+mod serve;
 mod unsloth;
 mod vllm;
 
+pub use serve::{basalt_port, strata_port};
 pub use seppia::seppia_port;
 pub use unsloth::{enable_auto_switch, studio_key, unsloth_port};
 pub use vllm::vllm_port;

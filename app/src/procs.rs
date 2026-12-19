@@ -116,6 +116,30 @@ fn classify(pid: &str, comm: &str, cmdline: &str) -> Option<&'static str> {
     // Several runtimes ship an engine called llama-server (Ollama 0.3x, LM Studio, Unsloth Studio),
     // so the owning systemd unit and the executable path decide, not the name.
     let cgroup = read(&format!("/proc/{pid}/cgroup"));
+    // Basalt runs a Python HTTP server (serve.server) that starts a `basalt` engine.
+    let lowered = cmdline.to_lowercase();
+    if cgroup.contains("basalt")
+        || comm == "basalt"
+        || lowered.contains("/basalt/")
+        || (lowered.contains("serve.server") && lowered.contains("basalt"))
+    {
+        return Some("basalt");
+    }
+    // Strata: the Python API server (serve.server) or the `strata_control` runtime supervisor,
+    // and an engine named `strata`. /usr/bin/strata is an unrelated GTK file manager, so that
+    // executable never counts as the engine.
+    let exe = fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|path| path.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let strata_serve = (lowered.contains("serve.server") || lowered.contains("serve/server.py"))
+        && lowered.contains("strata");
+    let strata_supervisor = (lowered.contains("strata_control") || lowered.contains("strata-control"))
+        && (lowered.contains("runtime") || lowered.contains("serve"));
+    if exe != "/usr/bin/strata"
+        && (cgroup.contains("strata") || lowered.contains("/strata/") || strata_serve || strata_supervisor)
+    {
+        return Some("strata");
+    }
     // Unsloth Studio (comm "unsloth") and its llama-server children come before Llama.cpp, whose
     // rule takes every llama-server; a model path of theirs may hold ".lmstudio" or "/ollama/".
     if comm == "unsloth"
@@ -159,9 +183,9 @@ pub fn process_table() -> BTreeMap<&'static str, Vec<Proc>> {
     let mut groups: BTreeMap<&'static str, Vec<Proc>> = BTreeMap::new();
     for pid in pids() {
         let comm = comm(&pid);
-        // vLLM runs as a Python program until it renames its workers.
+        // vLLM and Basalt/Strata run as Python programs (Basalt's engine is `basalt`).
         let maybe_vllm = comm.to_lowercase().starts_with("vllm") || comm.starts_with("python");
-        if !matches!(comm.as_str(), "llama-server" | "ollama" | "seppia" | "unsloth")
+        if !matches!(comm.as_str(), "llama-server" | "ollama" | "seppia" | "unsloth" | "basalt" | "strata")
             && !LLAMACPP_TOOLS.contains(&comm.as_str())
             && !comm.starts_with("lm-studio")
             && comm != "llmster"
@@ -174,7 +198,11 @@ pub fn process_table() -> BTreeMap<&'static str, Vec<Proc>> {
             continue;
         }
         let cmdline = cmdline(&pid);
-        if comm.starts_with("python") && !cmdline.contains("vllm") {
+        if comm.starts_with("python")
+            && !cmdline.contains("vllm")
+            && !cmdline.contains("basalt")
+            && !cmdline.contains("strata")
+        {
             continue;
         }
         if comm.starts_with("node") && !cmdline.contains(".lmstudio") {

@@ -1,0 +1,73 @@
+# Strata: runs as its own user service (strata.service). Basalt is a fork of Strata and
+# speaks the same API; the service stays up and unloads models through POST /models/unload,
+# loading them again on the next request.
+
+id = "strata"
+label = "Strata"
+
+[proxy]
+# BatteryProxy, when it is on in Settings.
+host = "127.0.0.1"
+port = 9082
+
+[upstream]
+# Where Strata listens (its official port): 8080 unless its --config / --profile JSON
+# sets another port.
+host = "127.0.0.1"
+port = 8080
+probe = "/health"
+
+[engine]
+command = ["strata"] # only with lifecycle.mode = "child"
+
+[wake]
+# Requests that load a model.
+methods = ["POST", "WS"]
+paths = [
+    "/completion",
+    "/completions",
+    "/v1/completions",
+    "/chat/completions",
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/messages/count_tokens",
+    "/responses",
+    "/v1/responses",
+    "/embeddings",
+    "/v1/embeddings",
+    "/rerank",
+    "/v1/rerank",
+    "/infill",
+    "/tokenize",
+    "/detokenize",
+    "/apply-template",
+    "/models/load",
+]
+unknown = "wake"
+unload_paths = ["/models/unload"]
+
+[quiet]
+# Answered without starting Strata.
+paths = ["/health", "/v1/health", "/props", "/models", "/v1/models", "/metrics", "/slots", "/running"]
+max_latency_ms = 500
+# Last answer kept for while the runtime is down.
+remember = ["/models", "/v1/models", "/props"]
+
+[quiet.synthesize]
+"/health" = { status = "ok" }
+"/props" = {}
+"/metrics" = ""
+"/slots" = []
+
+[lifecycle]
+mode = "external"                            # strata.service keeps it running
+unit = "strata.service"                      # only with systemd-user
+start_timeout_ms = 30000
+stop_timeout_ms = 10000
+verify = ["runtime_status"]
+on_verify_fail = "warn"
+
+[idle]
+after = "90s"
+action = "unload"     # unload | stop | nothing
+count_inflight = true
