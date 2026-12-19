@@ -754,6 +754,18 @@ impl Runtime {
                 let lms = self.config.command.first().cloned().unwrap_or("lms".into());
                 run(&[lms, "unload".into(), "--all".into()], self.config.lifecycle.stop_timeout);
             }
+            "basalt" | "strata" => {
+                let loaded = http::json(self.config.upstream, "/models");
+                for row in loaded.as_ref().and_then(|models| models["data"].as_array()).into_iter().flatten() {
+                    let state = row["status"]["value"].as_str().unwrap_or("loaded");
+                    if !matches!(state, "loaded" | "loading" | "sleeping") {
+                        continue;
+                    }
+                    if let Some(id) = row["id"].as_str() {
+                        http::post_json(self.config.upstream, "/models/unload", &json!({"model": id}));
+                    }
+                }
+            }
             _ => return,
         }
         log(&self.config.id, "unloaded");
@@ -822,7 +834,8 @@ impl Runtime {
         if self.has_work(configured) {
             Some(configured)
         } else {
-            (matches!(self.config.id.as_str(), "ollama" | "lmstudio") && self.up()).then_some("unload")
+            (matches!(self.config.id.as_str(), "ollama" | "lmstudio" | "basalt" | "strata") && self.up())
+                .then_some("unload")
         }
     }
 
@@ -1339,6 +1352,12 @@ mod tests {
         assert!(seppia.presets.as_ref().is_some_and(|path| path.ends_with("seppia/seppia.ini") && path.is_absolute()));
         assert_eq!(route(&seppia, "POST", "/v1/messages", false, b""), Route::Wake);
         assert_eq!(route(&seppia, "GET", "/v1/stats", false, b""), Route::Quiet);
+        let basalt = shipped("basalt");
+        assert_eq!((basalt.port, basalt.upstream), (9081, 8080));
+        assert_eq!(basalt.idle_action, "unload");
+        let strata = shipped("strata");
+        assert_eq!((strata.port, strata.upstream), (9082, 8080));
+        assert_eq!(strata.idle_action, "unload");
         let unsloth = shipped("unsloth");
         assert_eq!((unsloth.port, unsloth.upstream), (9004, 8888));
         assert_eq!(unsloth.args, ["-H", "127.0.0.1", "-p", "8888", "--api-only", "--disable-tools"]);

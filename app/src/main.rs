@@ -11,6 +11,9 @@
 //! - vLLM: `vllm serve` / vllm.entrypoints and its VLLM::* engine processes
 //! - Seppia: `seppia serve` (one model per process)
 //! - Unsloth: Unsloth Studio (`unsloth studio` / `unsloth run`) and the llama-server it runs
+//! - Basalt: the Basalt server (serve.server with a `basalt` engine)
+//! - Strata: the Strata server (serve.server, `strata_control.runtime`, or the `strata` engine;
+//!   never /usr/bin/strata, the unrelated GTK file manager)
 //!
 //! GPU metrics and per-process GPU memory come from all-smi, so the monitor
 //! shows which runtime actually holds VRAM on NVIDIA, AMD and Intel GPUs.
@@ -39,13 +42,15 @@ use hybrid::Saved;
 use procs::{clean, read, trusted};
 use runtimes::Runtimes;
 
-const RUNTIMES: [(&str, &str); 6] = [
+const RUNTIMES: [(&str, &str); 8] = [
     ("llamacpp", "Llama.cpp"),
     ("ollama", "Ollama"),
     ("lmstudio", "LM Studio"),
     ("vllm", "vLLM"),
     ("seppia", "Seppia"),
     ("unsloth", "Unsloth"),
+    ("basalt", "Basalt"),
+    ("strata", "Strata"),
 ];
 const HALF_GIB: u64 = 512 << 20;
 // /proc reports CPU time in USER_HZ, which Linux fixes at 100 for user space.
@@ -215,6 +220,12 @@ impl Engine {
         }
         if let Some(unsloth) = groups.get("unsloth").filter(|_| self.proxy_ports.is_none()) {
             self.runtimes.ports.insert("unsloth", runtimes::unsloth_port(unsloth));
+        }
+        if let Some(basalt) = groups.get("basalt").filter(|_| self.proxy_ports.is_none()) {
+            self.runtimes.ports.insert("basalt", runtimes::basalt_port(basalt));
+        }
+        if let Some(strata) = groups.get("strata").filter(|_| self.proxy_ports.is_none()) {
+            self.runtimes.ports.insert("strata", runtimes::strata_port(strata));
         }
         let mut clients = if groups.is_empty() { HashMap::new() } else { procs::clients_by_port(&self.runtimes.ports) };
         for label in procs::tool_clients(groups.get("llamacpp").map_or(&[], Vec::as_slice)) {

@@ -3,7 +3,7 @@ English | [Español](README.es.md)
 
 **See your GPU, CPU and RAM at a glance, right in the Omarchy bar, and what your local LLM is doing to them.**
 
-BattleStation is a small Omarchy bar widget that monitors your hardware. If you run local models with **Llama.cpp**, **Ollama**, **LM Studio** or **vLLM**, it also shows how much GPU memory they hold and how full their context is.
+BattleStation is a small Omarchy bar widget that monitors your hardware. If you run local models with **Llama.cpp**, **Ollama**, **LM Studio**, **vLLM**, **Basalt** or **Strata**, it also shows how much GPU memory they hold and how full their context is.
 
 - **Live hardware:** GPU, CPU and RAM right in the bar, with GPU temperature and power in the panel.
 - **Local LLMs:** the runtimes found on your machine, their VRAM, context and output, and **Detach** to free the GPU.
@@ -47,7 +47,7 @@ omarchy plugin enable io.github.vk2r.battle-station
 - **A small engine does the reading.** `bin/engine` (Rust, source in `app/`) runs while the widget is loaded and prints one JSON snapshot every two seconds. It uses under 1% of one CPU core and about 30 MiB of RAM.
 - **One engine, many views.** `EngineHub.qml` runs a single engine process and shares its snapshots with every bar widget and the panel. This matters with several monitors, where Omarchy builds one bar per screen: they all read the same engine instead of each starting its own.
 - **Hardware comes from the system.** CPU and RAM are read from `/proc`. GPU memory, load, temperature and power come from [all-smi](https://github.com/lablup/all-smi), which also tells the brand of the card.
-- **Runtimes are asked only when they are already running.** The engine queries their local status endpoints on `127.0.0.1` (Llama.cpp 8080, Ollama 11434, LM Studio 1234, vLLM 8000) and tells them apart by their systemd unit and executable path. It sends nothing over the network, and it never starts, stops or reconfigures a runtime unless you turn on [BatteryProxy](#batteryproxy).
+- **Runtimes are asked only when they are already running.** The engine queries their local status endpoints on `127.0.0.1` (Llama.cpp 8080, Ollama 11434, LM Studio 1234, vLLM 8000, Basalt and Strata 8080) and tells them apart by their systemd unit and executable path. It sends nothing over the network, and it never starts, stops or reconfigures a runtime unless you turn on [BatteryProxy](#batteryproxy).
 - **GPU memory per runtime** is taken from the GPU's per-process memory, so the bar can show how much VRAM the models hold, separate from the other apps.
 - **The interface only draws.** The bar widget and the panel are QML; they show whatever the latest snapshot says. The only things that change a runtime are **Detach** and BatteryProxy, both your choice.
 
@@ -95,9 +95,9 @@ The brand of your GPU is detected automatically and the plugin is coloured to ma
 
 - **GPU memory** as a ring, split into _Models_, _Apps_ and _Free_.
 - **Load**, **CPU** and **RAM** rings, with temperature and power for the GPU.
-- **Runtimes:** Llama.cpp, Ollama, LM Studio and vLLM, only the ones found on your machine. A running one gets its own card with its state, model, context and output fill, VRAM, CPU and RAM. With no runtime installed, the section is hidden.
+- **Runtimes:** Llama.cpp, Ollama, LM Studio, vLLM, Basalt and Strata, only the ones found on your machine. A running one gets its own card with its state, model, context and output fill, VRAM, CPU and RAM. With no runtime installed, the section is hidden.
 - **Context and output bars** turn green, yellow, orange and red as they fill up (50%, 75% and 90%).
-- **Detach** frees the GPU memory by unloading every loaded model. Ollama, LM Studio and the Llama.cpp router keep running and load a model again on the next request. A `llama-server` without the router, or vLLM, cannot unload a model, so its user systemd service is stopped instead.
+- **Detach** frees the GPU memory by unloading every loaded model. Ollama, LM Studio, Basalt, Strata and the Llama.cpp router keep running and load a model again on the next request. A `llama-server` without the router, or vLLM, cannot unload a model, so its user systemd service is stopped instead.
 - **Trace** opens btop.
 
 The plugin only reads information. It never starts, stops or changes a runtime unless you click **Detach** or turn on BatteryProxy.
@@ -133,6 +133,8 @@ On a laptop with a dedicated GPU, just asking a runtime for its status every two
   | Ollama    | `9434`       | `11434`                 |
   | LM Studio | `9234`       | `1234`                  |
   | vLLM      | `9000`       | `8000`                  |
+  | Basalt    | `9081`       | `8080`                  |
+  | Strata    | `9082`       | `8080`                  |
 
 - **Model calls wake the runtime.** A request that needs a model (chat, completions, embeddings, rerank, TTS... the list is per runtime) starts the runtime if it is down, waits until it answers its health check and then forwards the request untouched, streaming included (SSE, chunked and WebSockets). Unknown requests also wake it, so nothing new is ever lost.
 - **Monitoring never wakes it.** Status requests (`/health`, `/models`, `/metrics`, `/slots`, `/api/ps`, ...) are forwarded while the runtime is up and answered by BatteryProxy while it is down, with an empty reply or the last answer it remembers. The widget reads the runtimes through these ports too, so watching the bar does not wake the GPU.
