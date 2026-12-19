@@ -90,6 +90,13 @@ fn classify(pid: &str, comm: &str, cmdline: &str) -> Option<&'static str> {
     // Several runtimes ship an engine called llama-server (Ollama 0.3x, LM Studio),
     // so the owning systemd unit and the executable path decide, not the name.
     let cgroup = read(&format!("/proc/{pid}/cgroup"));
+    // Basalt runs a Python HTTP server (serve.server) that starts a `basalt` engine.
+    let lowered = cmdline.to_lowercase();
+    if cgroup.contains("basalt") || comm == "basalt" || lowered.contains("/basalt/")
+        || (lowered.contains("serve.server") && lowered.contains("basalt"))
+    {
+        return Some("basalt");
+    }
     if cgroup.contains("ollama.service")
         || comm == "ollama"
         || cmdline.contains("/ollama/")
@@ -116,12 +123,14 @@ pub fn process_table() -> BTreeMap<&'static str, Vec<Proc>> {
     let mut groups: BTreeMap<&'static str, Vec<Proc>> = BTreeMap::new();
     for pid in pids() {
         let comm = comm(&pid);
-        // vLLM runs as a Python program until it renames its workers.
+        // vLLM and Basalt run as Python programs (Basalt's engine is `basalt`).
         let maybe_vllm = comm.to_lowercase().starts_with("vllm") || comm.starts_with("python");
+        let maybe_basalt = comm == "basalt";
         if !matches!(comm.as_str(), "llama-server" | "ollama")
             && !LLAMACPP_TOOLS.contains(&comm.as_str())
             && !comm.starts_with("lm-studio")
             && !maybe_vllm
+            && !maybe_basalt
         {
             continue;
         }
@@ -129,7 +138,7 @@ pub fn process_table() -> BTreeMap<&'static str, Vec<Proc>> {
             continue;
         }
         let cmdline = cmdline(&pid);
-        if comm.starts_with("python") && !cmdline.contains("vllm") {
+        if comm.starts_with("python") && !cmdline.contains("vllm") && !cmdline.contains("basalt") {
             continue;
         }
         if let Some(runtime) = classify(&pid, &comm, &cmdline) {

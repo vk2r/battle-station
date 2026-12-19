@@ -20,7 +20,7 @@ mod http;
 mod procs;
 mod runtimes;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,8 +31,13 @@ use gpu::Gpu;
 use procs::{clean, read, trusted};
 use runtimes::Runtimes;
 
-const RUNTIMES: [(&str, &str); 4] =
-    [("llamacpp", "llama.cpp"), ("ollama", "Ollama"), ("lmstudio", "LM Studio"), ("vllm", "vLLM")];
+const RUNTIMES: [(&str, &str); 5] = [
+    ("llamacpp", "llama.cpp"),
+    ("basalt", "Basalt"),
+    ("ollama", "Ollama"),
+    ("lmstudio", "LM Studio"),
+    ("vllm", "vLLM"),
+];
 const HALF_GIB: u64 = 512 << 20;
 // /proc reports CPU time in USER_HZ, which Linux fixes at 100 for user space.
 const CLOCK_TICKS: f64 = 100.0;
@@ -101,7 +106,21 @@ impl Engine {
             let port = runtimes::vllm_port(vllm);
             self.runtimes.ports.insert("vllm", port);
         }
-        let mut clients = if groups.is_empty() { HashMap::new() } else { procs::clients_by_port(&self.runtimes.ports) };
+        if let Some(basalt) = groups.get("basalt") {
+            let port = runtimes::basalt_port(basalt);
+            self.runtimes.ports.insert("basalt", port);
+        }
+        // Only the ports of runtimes running now: Basalt and llama.cpp both default
+        // to 8080, so a stopped runtime must not claim the other's clients.
+        let running_ports: BTreeMap<&'static str, u16> = self
+            .runtimes
+            .ports
+            .iter()
+            .filter(|(runtime, _)| groups.contains_key(*runtime))
+            .map(|(runtime, port)| (*runtime, *port))
+            .collect();
+        let mut clients =
+            if running_ports.is_empty() { HashMap::new() } else { procs::clients_by_port(&running_ports) };
         for label in procs::tool_clients(groups.get("llamacpp").map_or(&[], Vec::as_slice)) {
             let labels = clients.entry("llamacpp").or_default();
             if !labels.contains(&label) {

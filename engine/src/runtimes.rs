@@ -186,7 +186,13 @@ pub struct Runtimes {
 
 impl Runtimes {
     pub fn new() -> Self {
-        let ports = BTreeMap::from([("llamacpp", 8080), ("ollama", 11434), ("lmstudio", 1234), ("vllm", 8000)]);
+        let ports = BTreeMap::from([
+            ("basalt", 8080),
+            ("llamacpp", 8080),
+            ("ollama", 11434),
+            ("lmstudio", 1234),
+            ("vllm", 8000),
+        ]);
         Runtimes {
             ports,
             start: Instant::now(),
@@ -206,6 +212,7 @@ impl Runtimes {
         let models = match runtime {
             _ if processes.is_empty() => Vec::new(),
             "llamacpp" => self.llamacpp_models(processes),
+            "basalt" => self.basalt_models(),
             "ollama" => self.ollama_models(),
             "vllm" => self.vllm_models(),
             _ => self.lmstudio_models(processes),
@@ -447,6 +454,105 @@ impl Runtimes {
         models
     }
 
+    // --- Basalt ---
+
+    /// Models, context fill and activity of a Basalt server.
+    ///
+    /// Basalt's HTTP API follows llama.cpp's (/models, /slots, /props): each
+    /// configured model has a status, and /slots lists the active model's
+    /// slots. /metrics answers Prometheus text (basalt_* series) when asked
+    /// with `?format=prometheus`: generation tokens and decode seconds give
+    /// the speed, decode_tokens_per_second the live rate.
+    fn basalt_models(&mut self) -> Vec<Model> {
+        let port = self.ports["basalt"];
+        let data = http::json(port, "/models");
+        let alias = http::json(port, "/props")
+            .and_then(|props| props.get("model_alias").cloned())
+            .map(|alias| text(Some(&alias)))
+            .unwrap_or_default();
+        let metrics = prometheus(port, "/metrics?format=prometheus", "basalt_");
+        let slots: Vec<Map<String, Value>> = match http::json(port, "/slots") {
+            Some(Value::Array(slots)) => slots.into_iter().filter_map(|slot| slot.as_object().cloned()).collect(),
+            _ => Vec::new(),
+        };
+        let mut models = Vec::new();
+        for row in rows(&data, "data") {
+            let status = text(row.get("status").and_then(|status| status.get("value")));
+            if !matches!(status.as_str(), "loaded" | "loading") {
+                continue;
+            }
+            let asleep = row.get("asleep").and_then(Value::as_bool).unwrap_or(false);
+            let state = if asleep { "sleeping".to_string() } else { status };
+            let id = text(row.get("id"));
+            let ctx = row
+                .get("context_length")
+                .filter(|value| !value.is_null())
+                .or_else(|| row.get("meta").and_then(|meta| meta.get("n_ctx")))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let mut model = base_model(clean(&id, 120), &state, ctx.clone());
+            if state == "loaded" && (alias.is_empty() || alias == id) {
+                let size = slots.iter().map(|slot| num(slot.get("n_ctx")).trunc()).fold(0.0, f64::max);
+                let used: f64 = slots.iter().map(|slot| num(slot.get("ctx_used")).trunc()).sum();
+                let (mut output_used, mut output_limit, mut generating) = (0.0, 0.0, false);
+                for slot in slots
+                    .iter()
+                    .filter(|slot| slot.get("is_processing").and_then(Value::as_bool).unwrap_or(false))
+                {
+                    let decoded = num(slot.get("generated")).trunc();
+                    let mut limit = num(slot.get("max_tokens")).trunc();
+                    if limit <= 0.0 {
+                        // unlimited: the reply can grow until the context is full
+                        limit = decoded.max(decoded + (size - used).max(0.0));
+                    }
+                    output_used += decoded;
+                    output_limit += limit;
+                    generating = true;
+                }
+
+                let key = format!("basalt/{id}");
+                let tokens = labeled(&metrics, "basalt_generation_tokens_total", &id);
+                let seconds = labeled(&metrics, "basalt_decode_seconds_total", &id);
+                let live_rate = labeled(&metrics, "basalt_decode_tokens_per_second", &id);
+                let speed = self.speed.entry(key.clone()).or_default();
+                speed.now = None;
+                match speed.counters {
+                    Some(previous) if tokens >= previous.0 && seconds >= previous.1 => {
+                        speed.add(tokens - previous.0, seconds - previous.1)
+                    }
+                    Some(_) => speed.reset(), // counters went back: the engine restarted
+                    None => {}
+                }
+                if !metrics.is_empty() {
+                    speed.counters = Some((tokens, seconds));
+                }
+                speed.server_avg = (tokens > 0.0 && seconds > 0.0).then(|| tokens / seconds);
+                if live_rate > 0.0 {
+                    speed.now = Some(live_rate);
+                }
+
+                let mut output = Model::new();
+                output.insert("output_used".into(), json!(output_used as i64));
+                output.insert("output_limit".into(), json!(output_limit as i64));
+                output.insert("generating".into(), json!(generating));
+                if generating {
+                    self.last_output.insert(id.clone(), output.clone());
+                } else if let Some(last) = self.last_output.get(&id) {
+                    output = last.clone();
+                    output.insert("generating".into(), json!(false));
+                }
+                model.extend(output);
+                model.insert("context_used".into(), json!(used as i64));
+                if size > 0.0 {
+                    model.insert("context".into(), json!(size as i64));
+                }
+                model.insert("speed".into(), self.speed[&key].report());
+            }
+            models.push(model);
+        }
+        models
+    }
+
     // --- Ollama, LM Studio ---
 
     fn ollama_models(&self) -> Vec<Model> {
@@ -561,7 +667,8 @@ impl Runtimes {
             "/etc/systemd/system",
             "/usr/lib/systemd/system",
         ];
-        const HINTS: [InstallHint; 4] = [
+        const HINTS: [InstallHint; 5] = [
+            ("basalt", &["basalt"], &["basalt-inference.service", "basalt.service"], &["~/.config/basalt"]),
             ("llamacpp", &["llama-server"], &["llama-server.service"], &[]),
             ("ollama", &["ollama"], &["ollama.service"], &[]),
             ("lmstudio", &["lms", "lm-studio"], &[], &["~/.lmstudio"]),
@@ -587,7 +694,18 @@ impl Runtimes {
     }
 }
 
-/// Context pool size (`-c` / `--ctx-size`, 0 = the model's own) and the KV-cache
+/// Sum of one Prometheus series, limited to samples labelled `model_name = model`.
+fn labeled(metrics: &Metrics, name: &str, model: &str) -> f64 {
+    metrics.get(name).map_or(0.0, |samples| {
+        samples
+            .iter()
+            .filter(|(labels, _)| labels.get("model_name").is_none_or(|owner| owner == model))
+            .map(|(_, value)| value)
+            .sum()
+    })
+}
+
+/// The API port from the `vllm serve` command line (default 8000).
 /// unification switch, from a llama-server command line.
 fn context_args(args: &[String]) -> (Option<f64>, Option<bool>) {
     let mut size = None;
@@ -628,6 +746,27 @@ fn server_for(processes: &[Proc], args: &[String]) -> Option<String> {
         let own = argv.get(1..).unwrap_or(&[]);
         (own == wanted_args || (wanted.is_some() && model_path(own) == wanted)).then(|| process.pid.clone())
     })
+}
+
+/// The API port of the Basalt server: `--port` on its command line, else
+/// `server.port` in the `--config` file it was started with, else 8080.
+pub fn basalt_port(processes: &[Proc]) -> u16 {
+    static PORT: OnceLock<Regex> = OnceLock::new();
+    let port = PORT.get_or_init(|| Regex::new(r"--port[=\s]+(\d+)").unwrap());
+    processes
+        .iter()
+        .find_map(|process| port.captures(&process.cmdline)?[1].parse().ok())
+        .or_else(|| {
+            processes.iter().find_map(|process| {
+                let args = argv(&process.pid);
+                let index = args.iter().position(|arg| arg == "--config" || arg == "--config-file")?;
+                let path = args.get(index + 1)?;
+                let text = std::fs::read_to_string(path).ok()?;
+                let config: Value = serde_json::from_str(&text).ok()?;
+                config.get("server")?.get("port")?.as_u64().map(|port| port as u16)
+            })
+        })
+        .unwrap_or(8080)
 }
 
 /// The API port from the `vllm serve` command line (default 8000).

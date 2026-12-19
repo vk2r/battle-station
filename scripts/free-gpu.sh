@@ -3,6 +3,7 @@
 # each runtime's own API where it has one, so its service keeps running and
 # loads them again on the next request:
 #   llama.cpp router  POST /models/unload for every loaded model
+#   Basalt            POST /models/unload for every loaded model
 #   Ollama            keep_alive 0 for every model in memory
 #   LM Studio         lms unload --all (its daemon keeps running)
 # A llama-server without the router, and vLLM, cannot unload a model: the user
@@ -46,6 +47,23 @@ if pids=$(pgrep -u "$UID" -x llama-server); then
       grep -qE 'ollama|lm-studio|\.lmstudio' "/proc/$pid/cmdline" 2>/dev/null && continue
       stop_units_of "$pid" && freed=1
     done
+  fi
+fi
+
+# Basalt (basalt-inference.service): unload every loaded model; the server keeps
+# running and loads a model again on the next request.
+if pgrep -u "$UID" -f -- '-m serve\.server' >/dev/null || pgrep -u "$UID" -x basalt >/dev/null; then
+  basalt_port=$(jq -r '.server.port // 8080' "$HOME/.config/basalt/basalt_config.json" 2>/dev/null)
+  [[ $basalt_port =~ ^[0-9]+$ ]] || basalt_port=8080
+  listing=$(api "http://127.0.0.1:$basalt_port/models" 2>/dev/null)
+  if jq -e '.data[0].owned_by == "basalt"' >/dev/null 2>&1 <<<"$listing"; then
+    models=$(jq -r '.data[] | select(.status.value == "loaded") | .id' <<<"$listing")
+    while IFS= read -r model; do
+      [[ -n $model ]] || continue
+      api -X POST -H 'Content-Type: application/json' \
+        -d "$(jq -cn --arg model "$model" '{model: $model}')" \
+        "http://127.0.0.1:$basalt_port/models/unload" >/dev/null && freed=1
+    done <<<"$models"
   fi
 fi
 
