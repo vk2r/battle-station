@@ -1,0 +1,58 @@
+# Seppia (seppia serve): started on the first model call with the model it asks for,
+# restarted with another one when a call asks for it (Seppia holds one model at a
+# time), stopped when idle.
+
+id = "seppia"
+label = "Seppia"
+
+[proxy]
+# BatteryProxy, when it is on in Settings.
+host = "127.0.0.1"
+port = 9003
+
+[upstream]
+# Where seppia serve listens (its official port): required_args passes this port,
+# replacing the user's.
+host = "127.0.0.1"
+port = 8003
+probe = "/health"
+
+[engine]
+command = ["seppia", "serve"]                 # or the absolute path to the binary
+presets = "~/seppia/seppia.ini"
+required_args = ["--port", "{upstream.port}"]
+
+[wake]
+# Requests that start seppia.
+methods = ["POST", "WS"]
+paths = [
+    "/v1/chat/completions",
+    "/v1/responses",
+    "/v1/messages",
+    "/v1/messages/count_tokens",
+]
+unknown = "wake"
+
+[quiet]
+# Answered without starting seppia. /v1/models comes from the presets file.
+paths = ["/health", "/v1/models", "/v1/stats", "/v1/logs"]
+max_latency_ms = 500
+
+[quiet.synthesize]
+"/health" = { status = "ok" }
+"/v1/stats" = {}
+
+[lifecycle]
+mode = "child"                                             # child | systemd-user | external
+unit = ""                                                  # only with systemd-user (no model switching)
+process_group = true
+start_timeout_ms = 300000
+stop_timeout_ms = 20000
+on_proxy_exit = "stop"
+verify = ["process_gone", "port_closed", "runtime_status"]
+on_verify_fail = "warn"
+
+[idle]
+after = "90s"
+action = "stop"       # stop | nothing
+count_inflight = true

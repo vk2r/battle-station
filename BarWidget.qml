@@ -3,6 +3,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui as Ui
 import "I18n.js" as I18n
 
@@ -24,7 +25,7 @@ Ui.BarWidget {
   // Same green / yellow / orange / red levels as the panel's context bars.
   property var levelPalette: ({ green: "#9cba64", yellow: "#d9ab5e", orange: "#e09355", red: "#db6c4f" })
   function levelColor(fraction) {
-    return fraction < 0 ? Color.accent
+    return fraction < 0 ? Commons.Color.accent
       : fraction >= 0.9 ? levelPalette.red
       : fraction >= 0.75 ? levelPalette.orange
       : fraction >= 0.5 ? levelPalette.yellow
@@ -32,7 +33,7 @@ Ui.BarWidget {
   }
 
   // Level meters on the bar: CPU, RAM and GPU load, from the engine snapshot.
-  readonly property color ink: root.bar ? root.bar.barForeground : Color.foreground
+  readonly property color ink: root.bar ? root.bar.barForeground : Commons.Color.foreground
   // GPU load in the brand colour the engine sends for the followed card; stock when it has none.
   readonly property color gpuTint: (stats.gpu && stats.gpu.color) || ink
   readonly property bool hasGpuLoad: stats.gpu !== undefined && stats.gpu !== null
@@ -48,7 +49,7 @@ Ui.BarWidget {
 
   FileView {
     id: themeColors
-    path: Color.currentThemePath + "/colors.toml"
+    path: Commons.Color.currentThemePath + "/colors.toml"
     printErrors: false
     onLoaded: {
       var found = {}
@@ -64,7 +65,7 @@ Ui.BarWidget {
   }
   // A theme switch changes the accent; re-read the named colours with it.
   Connections {
-    target: Color
+    target: Commons.Color
     function onAccentChanged() { themeColors.reload() }
   }
 
@@ -114,6 +115,35 @@ Ui.BarWidget {
     var next = Object.assign({}, root.settings || {})
     if (on) delete next[key]
     else next[key] = false
+    root.bar.shell.updateEntryInline(root.moduleName, next)
+  }
+
+  // BatteryProxy, switched on in the settings' Plugin section; stored only when on.
+  readonly property bool batteryProxy: String(root.setting("batteryProxy", false)) === "true"
+  function setBatteryProxy(on) {
+    if (!root.bar || !root.bar.shell || typeof root.bar.shell.updateEntryInline !== "function") return
+    var next = Object.assign({}, root.settings || {})
+    if (on) next.batteryProxy = true
+    else delete next.batteryProxy
+    root.bar.shell.updateEntryInline(root.moduleName, next)
+  }
+
+  // BatteryProxy's idle timeout in seconds, picked on its settings card: how long a runtime goes
+  // without calls before its idle action runs, on top of every runtime's own `[idle] after`.
+  // The default removes the key, like the other settings; the engine gets it as --idle-timeout.
+  readonly property int idleTimeoutDefault: 90
+  function clampIdleTimeout(seconds) {
+    var value = Math.round(Number(seconds))
+    if (!isFinite(value) || value <= 0) value = root.idleTimeoutDefault
+    return Math.max(10, Math.min(3600, value))
+  }
+  readonly property int batteryProxyIdle: root.clampIdleTimeout(root.setting("bpIdleTimeout", root.idleTimeoutDefault))
+  function setBatteryProxyIdle(seconds) {
+    if (!root.bar || !root.bar.shell || typeof root.bar.shell.updateEntryInline !== "function") return
+    var next = Object.assign({}, root.settings || {})
+    var value = root.clampIdleTimeout(seconds)
+    if (value === root.idleTimeoutDefault) delete next.bpIdleTimeout
+    else next.bpIdleTimeout = value
     root.bar.shell.updateEntryInline(root.moduleName, next)
   }
 
@@ -243,7 +273,7 @@ Ui.BarWidget {
   component ModelRing: Canvas {
     property real fraction: 0
     readonly property real shown: Math.max(0, Math.min(1, fraction))
-    property color tint: Color.accent
+    property color tint: Commons.Color.accent
     property color ink: root.ink
     readonly property real thickness: Style.space(2)
 
