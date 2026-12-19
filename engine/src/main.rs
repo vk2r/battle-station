@@ -31,9 +31,10 @@ use gpu::Gpu;
 use procs::{clean, read, trusted};
 use runtimes::Runtimes;
 
-const RUNTIMES: [(&str, &str); 5] = [
+const RUNTIMES: [(&str, &str); 6] = [
     ("llamacpp", "llama.cpp"),
     ("basalt", "Basalt"),
+    ("strata", "Strata"),
     ("ollama", "Ollama"),
     ("lmstudio", "LM Studio"),
     ("vllm", "vLLM"),
@@ -109,6 +110,10 @@ impl Engine {
         if let Some(basalt) = groups.get("basalt") {
             let port = runtimes::basalt_port(basalt);
             self.runtimes.ports.insert("basalt", port);
+        }
+        if let Some(strata) = groups.get("strata") {
+            let port = runtimes::strata_port(strata);
+            self.runtimes.ports.insert("strata", port);
         }
         // Only the ports of runtimes running now: Basalt and llama.cpp both default
         // to 8080, so a stopped runtime must not claim the other's clients.

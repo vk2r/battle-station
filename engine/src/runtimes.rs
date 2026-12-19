@@ -188,6 +188,7 @@ impl Runtimes {
     pub fn new() -> Self {
         let ports = BTreeMap::from([
             ("basalt", 8080),
+            ("strata", 8080),
             ("llamacpp", 8080),
             ("ollama", 11434),
             ("lmstudio", 1234),
@@ -212,7 +213,8 @@ impl Runtimes {
         let models = match runtime {
             _ if processes.is_empty() => Vec::new(),
             "llamacpp" => self.llamacpp_models(processes),
-            "basalt" => self.basalt_models(),
+            "basalt" => self.serve_models("basalt"),
+            "strata" => self.serve_models("strata"),
             "ollama" => self.ollama_models(),
             "vllm" => self.vllm_models(),
             _ => self.lmstudio_models(processes),
@@ -456,28 +458,36 @@ impl Runtimes {
 
     // --- Basalt ---
 
-    /// Models, context fill and activity of a Basalt server.
+    /// Models, context fill and activity of a Basalt or Strata server.
     ///
-    /// Basalt's HTTP API follows llama.cpp's (/models, /slots, /props): each
-    /// configured model has a status, and /slots lists the active model's
-    /// slots. /metrics answers Prometheus text (basalt_* series) when asked
-    /// with `?format=prometheus`: generation tokens and decode seconds give
-    /// the speed, decode_tokens_per_second the live rate.
-    fn basalt_models(&mut self) -> Vec<Model> {
-        let port = self.ports["basalt"];
+    /// Basalt is a fork of Strata and both speak the same HTTP API, which
+    /// follows llama.cpp's (/models, /slots, /props): each configured model
+    /// has a status, and /slots lists the active model's slots. /metrics
+    /// answers Prometheus text when asked with `?format=prometheus`:
+    /// generation tokens and decode seconds give the speed,
+    /// decode_tokens_per_second the live rate. Basalt names those series
+    /// `basalt_*`, Strata `strata_*`; whichever prefix the server exports is
+    /// used.
+    fn serve_models(&mut self, runtime: &'static str) -> Vec<Model> {
+        let port = self.ports[runtime];
         let data = http::json(port, "/models");
         let alias = http::json(port, "/props")
             .and_then(|props| props.get("model_alias").cloned())
             .map(|alias| text(Some(&alias)))
             .unwrap_or_default();
-        let metrics = prometheus(port, "/metrics?format=prometheus", "basalt_");
+        let metrics = prometheus(port, "/metrics?format=prometheus", "");
         let slots: Vec<Map<String, Value>> = match http::json(port, "/slots") {
             Some(Value::Array(slots)) => slots.into_iter().filter_map(|slot| slot.as_object().cloned()).collect(),
             _ => Vec::new(),
         };
         let mut models = Vec::new();
         for row in rows(&data, "data") {
-            let status = text(row.get("status").and_then(|status| status.get("value")));
+            // Strata releases before the fork may omit the status row: a listed
+            // model then counts as loaded.
+            let status = match row.get("status").and_then(|status| status.get("value")) {
+                Some(value) => text(Some(value)),
+                None => "loaded".to_string(),
+            };
             if !matches!(status.as_str(), "loaded" | "loading") {
                 continue;
             }
@@ -510,10 +520,10 @@ impl Runtimes {
                     generating = true;
                 }
 
-                let key = format!("basalt/{id}");
-                let tokens = labeled(&metrics, "basalt_generation_tokens_total", &id);
-                let seconds = labeled(&metrics, "basalt_decode_seconds_total", &id);
-                let live_rate = labeled(&metrics, "basalt_decode_tokens_per_second", &id);
+                let key = format!("{runtime}/{id}");
+                let tokens = serve_metric(&metrics, "generation_tokens_total", &id);
+                let seconds = serve_metric(&metrics, "decode_seconds_total", &id);
+                let live_rate = serve_metric(&metrics, "decode_tokens_per_second", &id);
                 let speed = self.speed.entry(key.clone()).or_default();
                 speed.now = None;
                 match speed.counters {
@@ -667,8 +677,19 @@ impl Runtimes {
             "/etc/systemd/system",
             "/usr/lib/systemd/system",
         ];
-        const HINTS: [InstallHint; 5] = [
+        const HINTS: [InstallHint; 6] = [
             ("basalt", &["basalt"], &["basalt-inference.service", "basalt.service"], &["~/.config/basalt"]),
+            // `strata` is NOT looked up on PATH: /usr/bin/strata is an unrelated
+            // GTK file manager, and ~/.config/strata or ~/.local/state/strata may
+            // be its folders too. The Strata Terminal installs its CLI at
+            // ~/.local/bin/strata and its files under ~/.local/share/strata,
+            // with live runtime records in ~/.local/state/strata/runtime.
+            (
+                "strata",
+                &[],
+                &["strata.service"],
+                &["~/.local/share/strata", "~/.local/bin/strata", "~/.local/state/strata/runtime"],
+            ),
             ("llamacpp", &["llama-server"], &["llama-server.service"], &[]),
             ("ollama", &["ollama"], &["ollama.service"], &[]),
             ("lmstudio", &["lms", "lm-studio"], &[], &["~/.lmstudio"]),
@@ -694,6 +715,16 @@ impl Runtimes {
     }
 }
 
+/// Sum of the `generation_tokens_total`-style series whether the server
+/// exports it as `basalt_*` or `strata_*`.
+fn serve_metric(metrics: &Metrics, suffix: &str, model: &str) -> f64 {
+    let name = ["basalt_", "strata_"]
+        .iter()
+        .map(|prefix| format!("{prefix}{suffix}"))
+        .find(|name| metrics.contains_key(name));
+    name.map_or(0.0, |name| labeled(metrics, &name, model))
+}
+
 /// Sum of one Prometheus series, limited to samples labelled `model_name = model`.
 fn labeled(metrics: &Metrics, name: &str, model: &str) -> f64 {
     metrics.get(name).map_or(0.0, |samples| {
@@ -705,7 +736,7 @@ fn labeled(metrics: &Metrics, name: &str, model: &str) -> f64 {
     })
 }
 
-/// The API port from the `vllm serve` command line (default 8000).
+/// Context pool size (`-c` / `--ctx-size`, 0 = the model's own) and the KV-cache
 /// unification switch, from a llama-server command line.
 fn context_args(args: &[String]) -> (Option<f64>, Option<bool>) {
     let mut size = None;
@@ -765,6 +796,63 @@ pub fn basalt_port(processes: &[Proc]) -> u16 {
                 let config: Value = serde_json::from_str(&text).ok()?;
                 config.get("server")?.get("port")?.as_u64().map(|port| port as u16)
             })
+        })
+        .unwrap_or(8080)
+}
+
+/// The Strata API port: `--port` on its command line, else the port in the
+/// `--config` JSON or the `--profile` JSON under ~/.config/strata/profiles or
+/// ~/.local/state/strata/launch, else 8080.
+pub fn strata_port(processes: &[Proc]) -> u16 {
+    static PORT: OnceLock<Regex> = OnceLock::new();
+    let port = PORT.get_or_init(|| Regex::new(r"--port[=\s]+(\d+)").unwrap());
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut configs: Vec<String> = Vec::new();
+    for process in processes {
+        if let Some(found) = port.captures(&process.cmdline).and_then(|caps| caps[1].parse().ok()) {
+            return found;
+        }
+        let args = argv(&process.pid);
+        for (index, arg) in args.iter().enumerate() {
+            match arg.as_str() {
+                "--config" | "--config-file" => {
+                    if let Some(path) = args.get(index + 1) {
+                        configs.push(path.clone());
+                    }
+                }
+                "--profile" => {
+                    if let Some(name) = args.get(index + 1).filter(|name| {
+                        !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_.".contains(ch))
+                    }) {
+                        configs.push(format!("{home}/.config/strata/profiles/{name}.json"));
+                        configs.push(format!("{home}/.local/state/strata/launch/{name}.json"));
+                    }
+                }
+                _ => {
+                    if let Some(path) = arg.strip_prefix("--config=") {
+                        configs.push(path.to_string());
+                    }
+                }
+            }
+        }
+    }
+    configs
+        .iter()
+        .find_map(|path| {
+            let config: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+            let found = config
+                .get("port")
+                .and_then(Value::as_u64)
+                .or_else(|| config.get("server").and_then(|server| server.get("port")).and_then(Value::as_u64))
+                .or_else(|| config.get("profile").and_then(|profile| profile.get("port")).and_then(Value::as_u64))
+                .or_else(|| {
+                    config
+                        .get("profile")
+                        .and_then(|profile| profile.get("server"))
+                        .and_then(|server| server.get("port"))
+                        .and_then(Value::as_u64)
+                })?;
+            (1..=65535).contains(&found).then_some(found as u16)
         })
         .unwrap_or(8080)
 }

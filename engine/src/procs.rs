@@ -97,6 +97,21 @@ fn classify(pid: &str, comm: &str, cmdline: &str) -> Option<&'static str> {
     {
         return Some("basalt");
     }
+    // Strata: the Python API server (serve.server) or the `strata_control` runtime
+    // supervisor, and an engine named `strata`. /usr/bin/strata is an unrelated
+    // GTK file manager, so that executable never counts as the engine.
+    let exe = fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|path| path.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let strata_serve = (lowered.contains("serve.server") || lowered.contains("serve/server.py"))
+        && lowered.contains("strata");
+    let strata_supervisor = (lowered.contains("strata_control") || lowered.contains("strata-control"))
+        && (lowered.contains("runtime") || lowered.contains("serve"));
+    if exe != "/usr/bin/strata"
+        && (cgroup.contains("strata") || lowered.contains("/strata/") || strata_serve || strata_supervisor)
+    {
+        return Some("strata");
+    }
     if cgroup.contains("ollama.service")
         || comm == "ollama"
         || cmdline.contains("/ollama/")
@@ -126,11 +141,13 @@ pub fn process_table() -> BTreeMap<&'static str, Vec<Proc>> {
         // vLLM and Basalt run as Python programs (Basalt's engine is `basalt`).
         let maybe_vllm = comm.to_lowercase().starts_with("vllm") || comm.starts_with("python");
         let maybe_basalt = comm == "basalt";
+        let maybe_strata = comm == "strata";
         if !matches!(comm.as_str(), "llama-server" | "ollama")
             && !LLAMACPP_TOOLS.contains(&comm.as_str())
             && !comm.starts_with("lm-studio")
             && !maybe_vllm
             && !maybe_basalt
+            && !maybe_strata
         {
             continue;
         }
@@ -138,7 +155,11 @@ pub fn process_table() -> BTreeMap<&'static str, Vec<Proc>> {
             continue;
         }
         let cmdline = cmdline(&pid);
-        if comm.starts_with("python") && !cmdline.contains("vllm") && !cmdline.contains("basalt") {
+        if comm.starts_with("python")
+            && !cmdline.contains("vllm")
+            && !cmdline.contains("basalt")
+            && !cmdline.contains("strata")
+        {
             continue;
         }
         if let Some(runtime) = classify(&pid, &comm, &cmdline) {
